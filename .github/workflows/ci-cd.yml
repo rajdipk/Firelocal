@@ -187,6 +187,8 @@ jobs:
           dart pub get
 
       - name: Test Dart Package
+        env:
+          FIRELOCAL_LIBRARY_PATH: ${{ github.workspace }}/target/release/libfirelocal_core.so
         run: |
           cd bindings/dart
           dart test
