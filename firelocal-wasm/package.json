@@ -21,8 +21,7 @@
         "firestore",
         "offline",
         "database",
-        "wasm",
-        "indexeddb"
+        "wasm"
     ],
     "author": "FireLocal Team",
     "license": "MIT",

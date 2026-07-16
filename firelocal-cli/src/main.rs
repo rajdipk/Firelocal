@@ -94,17 +94,19 @@ fn main() -> Result<()> {
             println!("Written {} = {}", key.green(), value);
         }
         Commands::Get { key, db_path } => {
-            let mut db = FireLocal::new(db_path).context("Failed to open DB")?; // mut required for method signature if internal mutable? No, get is &self usually, but load_rules needs mut.
+            let mut db = FireLocal::new(db_path).context("Failed to open DB")?;
             db.load_rules("service cloud.firestore { match /databases/{database}/documents { match /{document=**} { allow read, write: if true; } } }")?;
 
-            if let Ok(Some(bytes)) = db.get(&key) {
-                if let Ok(s) = std::str::from_utf8(&bytes) {
-                    println!("{}", s);
-                } else {
-                    println!("{:?}", bytes);
+            match db.get(&key) {
+                Ok(Some(bytes)) => match std::str::from_utf8(&bytes) {
+                    Ok(s) => println!("{}", s),
+                    Err(_) => println!("{:?}", bytes),
+                },
+                Ok(None) => println!("{}", "Not found".red()),
+                Err(e) => {
+                    eprintln!("{}: {}", "Error".red(), e);
+                    std::process::exit(1);
                 }
-            } else {
-                println!("{}", "Not found".red());
             }
         }
         Commands::Flush { db_path } => {
@@ -193,6 +195,13 @@ fn main() -> Result<()> {
                                 }
                                 Err(e) => println!("Error: {}", e.red()),
                             },
+                            "stats" => {
+                                let stats = db.stats();
+                                println!("  Memtable entries: {}", stats.memtable_entries);
+                                println!("  Memtable bytes:   {}", stats.memtable_bytes);
+                                println!("  SST files:        {}", stats.sst_files);
+                                println!("  WAL bytes:        {}", stats.wal_bytes);
+                            }
                             "help" => {
                                 println!("Available commands:");
                                 println!("  put <key> <json>  - Write document");
@@ -200,6 +209,7 @@ fn main() -> Result<()> {
                                 println!("  del <key>         - Delete document");
                                 println!("  flush             - Flush memtable to SST");
                                 println!("  compact           - Run compaction");
+                                println!("  stats             - Show database statistics");
                                 println!("  help              - Show this help");
                                 println!("  exit/quit         - Exit shell");
                             }
@@ -254,7 +264,7 @@ fn main() -> Result<()> {
             }
         },
         Commands::Compact { db_path } => {
-            let db = FireLocal::new(db_path).context("Failed to open DB")?;
+            let mut db = FireLocal::new(db_path).context("Failed to open DB")?;
             match db.compact() {
                 Ok(stats) => {
                     println!("{}", "Compaction completed!".green());

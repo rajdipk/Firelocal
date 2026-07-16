@@ -1,112 +1,84 @@
 # FireLocal WASM
 
-WebAssembly bindings for FireLocal - run offline-first database in the browser!
+WebAssembly binding for FireLocal — an offline-first, Firestore-style document database, running in the browser.
 
-## Installation
+> **Status: experimental.** Storage is **in-memory**; the database does not automatically persist across page reloads. Persistence is explicit via snapshots (see below).
+
+## Build
 
 ```bash
-npm install firelocal-wasm
+wasm-pack build --target web --release
 ```
 
 ## Quick Start
 
 ```javascript
-import init, { FireLocal, serverTimestamp, increment } from 'firelocal-wasm';
+import init, { FireLocal } from 'firelocal-wasm';
 
-async function main() {
-  // Initialize WASM
-  await init();
+await init();
 
-  // Create database (uses IndexedDB)
-  const db = new FireLocal('my-app-db');
+const db = new FireLocal('my-app-db');
 
-  // Write documents
-  await db.put('users/alice', {
-    name: 'Alice',
-    age: 30,
-    created: serverTimestamp()
-  });
+// Values must be JSON-serializable
+db.put('users/alice', { name: 'Alice', age: 30 });
 
-  // Read documents
-  const user = await db.get('users/alice');
-  console.log(user);
-
-  // Batch operations
-  const batch = db.batch();
-  batch.set('users/bob', { name: 'Bob' });
-  batch.set('users/charlie', { name: 'Charlie' });
-  await batch.commit();
-
-  // Compaction
-  const stats = await db.compact();
-  console.log(`Removed ${stats.tombstones_removed} tombstones`);
-}
-
-main();
+const user = db.get('users/alice');   // plain JS object, or null
+db.delete('users/alice');
 ```
 
-## FieldValue Helpers
+## Persistence via snapshots
+
+The browser has no direct filesystem, so persistence is the host app's job:
 
 ```javascript
-import { serverTimestamp, increment, arrayUnion } from 'firelocal-wasm';
+// Save: serialize the whole database and store it wherever you like
+const bytes = db.exportSnapshot();           // Uint8Array
+await idbKeyval.set('firelocal-snapshot', bytes);  // e.g. IndexedDB
 
-await db.put('posts/1', {
-  title: 'Hello WASM!',
-  views: increment(1),
-  tags: arrayUnion(['wasm', 'rust']),
-  updated: serverTimestamp()
-});
+// Restore on next load
+const saved = await idbKeyval.get('firelocal-snapshot');
+const db = saved
+  ? FireLocal.importSnapshot('my-app-db', saved)
+  : new FireLocal('my-app-db');
 ```
 
-## Browser Support
+## Security rules
 
-- Chrome/Edge 87+
-- Firefox 78+
-- Safari 14+
-
-Requires WebAssembly and IndexedDB support.
-
-## API Reference
-
-### FireLocal
-
-- `new FireLocal(path: string)` - Create database
-- `put(key: string, value: object): Promise<void>` - Write document
-- `get(key: string): Promise<object>` - Read document
-- `delete(key: string): Promise<void>` - Delete document
-- `batch(): WriteBatch` - Create batch
-- `compact(): Promise<CompactionStats>` - Run compaction
-
-### WriteBatch
-
-- `set(path: string, data: object)` - Add set operation
-- `delete(path: string)` - Add delete operation
-- `commit(): Promise<void>` - Commit atomically
-
-### FieldValue Functions
-
-- `serverTimestamp()` - Current timestamp
-- `increment(n: number)` - Increment field
-- `arrayUnion(elements: any[])` - Add to array
-- `arrayRemove(elements: any[])` - Remove from array
-- `deleteField()` - Delete field
-
-## Building from Source
-
-```bash
-# Install wasm-pack
-curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
-
-# Build for web
-npm run build
-
-# Build for Node.js
-npm run build:nodejs
-
-# Run tests
-npm test
+```javascript
+db.loadRules(`
+  service cloud.firestore {
+    match /databases/{database}/documents {
+      match /users/{userId} {
+        allow read: if request.auth != null;
+        allow write: if request.auth.uid == userId;
+      }
+    }
+  }
+`);
+db.setAuthUid('alice');   // or db.setAuthUid(null) to sign out
 ```
+
+## Maintenance
+
+```javascript
+db.flush();                 // memtable -> SST, truncate WAL
+const stats = db.compact(); // real stats: { filesBefore, filesAfter, tombstonesRemoved, ... }
+console.log(db.stats());    // { memtableEntries, memtableBytes, sstFiles, walBytes }
+```
+
+## API
+
+| Method | Description |
+|--------|-------------|
+| `new FireLocal(path)` | Create an empty in-memory database |
+| `FireLocal.importSnapshot(path, bytes)` | Reopen from a snapshot |
+| `exportSnapshot(): Uint8Array` | Serialize the database for external storage |
+| `put(key, value)` | Write a JSON document |
+| `get(key)` | Read a document (object or `null`) |
+| `delete(key)` | Delete a document |
+| `loadRules(rules)` / `setAuthUid(uid)` | Security rules + auth context |
+| `flush()` / `compact()` / `stats()` | Maintenance and monitoring |
 
 ## License
 
-MIT License
+MIT

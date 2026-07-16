@@ -112,7 +112,7 @@ impl FireLocal {
     /// Run compaction
     #[napi]
     pub fn compact(&self) -> Result<CompactionStats> {
-        let db = self
+        let mut db = self
             .inner
             .lock()
             .map_err(|_| Error::new(Status::GenericFailure, "Lock error".to_string()))?;

@@ -60,42 +60,31 @@ typedef FireLocalCompact = Pointer<Utf8> Function(Pointer<Void>);
 typedef FireLocalFlushNative = Int32 Function(Pointer<Void>);
 typedef FireLocalFlush = int Function(Pointer<Void>);
 
-// Load native library
+// Load native library.
+//
+// Resolution order:
+//   1. FIRELOCAL_LIBRARY_PATH environment variable (full path to the library)
+//   2. The platform library name, resolved by the system loader
+//      (current directory, rpath, LD_LIBRARY_PATH / PATH / DYLD_LIBRARY_PATH)
 DynamicLibrary _loadLibrary() {
-  if (Platform.isWindows) {
-    // Try to load from multiple locations
-    try {
-      // First try relative path from Flutter app
-      return DynamicLibrary.open('firelocal_core.dll');
-    } catch (e) {
-      // Try absolute path from FireLocal project
-      try {
-        return DynamicLibrary.open(
-            r'D:\projects\firelocal\target\release\firelocal_core.dll');
-      } catch (e2) {
-        // Try debug build
-        return DynamicLibrary.open(
-            r'D:\projects\firelocal\target\debug\firelocal_core.dll');
-      }
-    }
-  } else if (Platform.isMacOS) {
-    // Try multiple paths for macOS
-    try {
-      return DynamicLibrary.open('libfirelocal_core.dylib');
-    } catch (e) {
-      return DynamicLibrary.open('/home/pikachu/projects/Firelocal/target/release/libfirelocal_core.dylib');
-    }
-  } else {
-    // Linux - try multiple paths
-    try {
-      return DynamicLibrary.open('libfirelocal_core.so');
-    } catch (e) {
-      try {
-        return DynamicLibrary.open('/home/pikachu/projects/Firelocal/target/release/libfirelocal_core.so');
-      } catch (e2) {
-        return DynamicLibrary.open('/home/pikachu/projects/Firelocal/target/debug/libfirelocal_core.so');
-      }
-    }
+  final envPath = Platform.environment['FIRELOCAL_LIBRARY_PATH'];
+  if (envPath != null && envPath.isNotEmpty) {
+    return DynamicLibrary.open(envPath);
+  }
+
+  final libName = Platform.isWindows
+      ? 'firelocal_core.dll'
+      : Platform.isMacOS
+          ? 'libfirelocal_core.dylib'
+          : 'libfirelocal_core.so';
+
+  try {
+    return DynamicLibrary.open(libName);
+  } catch (e) {
+    throw UnsupportedError(
+        'Could not load $libName. Build it with `cargo build --release -p '
+        'firelocal-core`, then either place it on the library search path or '
+        'set FIRELOCAL_LIBRARY_PATH to its full path. ($e)');
   }
 }
 
