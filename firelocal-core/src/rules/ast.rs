@@ -1,5 +1,98 @@
 use std::collections::HashMap;
 
+/// Request-time context used when evaluating rule conditions.
+#[derive(Debug, Clone, Default)]
+pub struct RequestContext {
+    /// The authenticated user id (`request.auth.uid`), if any.
+    pub auth_uid: Option<String>,
+}
+
+/// An operand inside a rule condition.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Operand {
+    Bool(bool),
+    Str(String),
+    Null,
+    /// `request.auth` — null when unauthenticated
+    Auth,
+    /// `request.auth.uid`
+    AuthUid,
+    /// A path variable captured by a `{name}` segment in a match pattern
+    Var(String),
+}
+
+/// A parsed rule condition. Unsupported constructs are rejected at parse
+/// time (load_rules fails) rather than silently evaluated to false.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Condition {
+    Const(bool),
+    Eq(Operand, Operand),
+    Ne(Operand, Operand),
+    And(Box<Condition>, Box<Condition>),
+    Or(Box<Condition>, Box<Condition>),
+    Not(Box<Condition>),
+}
+
+/// Value an operand resolves to during evaluation.
+#[derive(Debug, Clone, PartialEq)]
+enum Resolved {
+    Str(String),
+    Bool(bool),
+    Null,
+    /// `request.auth` when a user is signed in: non-null, but not a scalar.
+    Present,
+    /// An undefined variable. Comparisons involving it are always false
+    /// (deny-safe), mirroring Firestore's error-means-deny behavior.
+    Missing,
+}
+
+impl Operand {
+    fn resolve(&self, ctx: &RequestContext, vars: &HashMap<String, String>) -> Resolved {
+        match self {
+            Operand::Bool(b) => Resolved::Bool(*b),
+            Operand::Str(s) => Resolved::Str(s.clone()),
+            Operand::Null => Resolved::Null,
+            Operand::Auth => match ctx.auth_uid {
+                Some(_) => Resolved::Present,
+                None => Resolved::Null,
+            },
+            Operand::AuthUid => match &ctx.auth_uid {
+                Some(uid) => Resolved::Str(uid.clone()),
+                None => Resolved::Null,
+            },
+            Operand::Var(name) => match vars.get(name) {
+                Some(v) => Resolved::Str(v.clone()),
+                None => Resolved::Missing,
+            },
+        }
+    }
+}
+
+impl Condition {
+    pub fn evaluate(&self, ctx: &RequestContext, vars: &HashMap<String, String>) -> bool {
+        match self {
+            Condition::Const(b) => *b,
+            Condition::Eq(a, b) => {
+                let (a, b) = (a.resolve(ctx, vars), b.resolve(ctx, vars));
+                if a == Resolved::Missing || b == Resolved::Missing {
+                    return false;
+                }
+                a == b
+            }
+            Condition::Ne(a, b) => {
+                let (a, b) = (a.resolve(ctx, vars), b.resolve(ctx, vars));
+                if a == Resolved::Missing || b == Resolved::Missing {
+                    return false;
+                }
+                a != b
+            }
+            Condition::And(a, b) => a.evaluate(ctx, vars) && b.evaluate(ctx, vars),
+            Condition::Or(a, b) => a.evaluate(ctx, vars) || b.evaluate(ctx, vars),
+            Condition::Not(inner) => !inner.evaluate(ctx, vars),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Ruleset {
     pub service_name: String,
@@ -16,17 +109,24 @@ pub struct MatchBlock {
 #[derive(Debug, Clone)]
 pub struct AllowStatement {
     pub operations: Vec<String>,
-    pub condition: String,
+    pub condition: Condition,
+}
+
+/// True when an allow statement's operation list covers the requested
+/// operation. `read` covers `get` and `list`; `write` covers `create`,
+/// `update` and `delete`.
+fn operation_covered(operations: &[String], op: &str) -> bool {
+    operations.iter().any(|o| o == op)
+        || (matches!(op, "get" | "list" | "read") && operations.iter().any(|o| o == "read"))
+        || (matches!(op, "create" | "update" | "delete" | "write")
+            && operations.iter().any(|o| o == "write"))
 }
 
 impl Ruleset {
-    pub fn is_allowed(
-        &self,
-        path: &str,
-        operation: &str,
-        context: &HashMap<String, String>,
-    ) -> bool {
-        self.match_block.matches_recursive(path, operation, context)
+    pub fn is_allowed(&self, path: &str, operation: &str, ctx: &RequestContext) -> bool {
+        let vars = HashMap::new();
+        self.match_block
+            .matches_recursive(path, operation, ctx, &vars)
     }
 }
 
@@ -36,19 +136,20 @@ impl MatchBlock {
         &self,
         remaining_path: &str,
         operation: &str,
-        _context: &HashMap<String, String>,
+        ctx: &RequestContext,
+        inherited_vars: &HashMap<String, String>,
     ) -> bool {
         // 1. Try to consume the current pattern from the remaining path
-        if let Some(remainder) = self.consume_pattern(remaining_path) {
-            // Match successful!
+        if let Some((remainder, captured)) = self.consume_pattern(remaining_path) {
+            let mut vars = inherited_vars.clone();
+            vars.extend(captured);
 
-            // 2. If exact match (remainder empty or just /), check ALLOWS
+            // 2. If exact match (remainder empty), check ALLOWS
             let is_exact = remainder.trim_matches('/').is_empty();
             if is_exact {
                 for allow in &self.allow_statements {
-                    if (allow.operations.contains(&operation.to_string())
-                        || allow.operations.contains(&"match_all".to_string()))
-                        && allow.condition.trim() == "true"
+                    if operation_covered(&allow.operations, operation)
+                        && allow.condition.evaluate(ctx, &vars)
                     {
                         return true;
                     }
@@ -57,7 +158,7 @@ impl MatchBlock {
 
             // 3. Check sub-matches with the remainder
             for sub in &self.sub_matches {
-                if sub.matches_recursive(remainder, operation, _context) {
+                if sub.matches_recursive(remainder, operation, ctx, &vars) {
                     return true;
                 }
             }
@@ -66,7 +167,9 @@ impl MatchBlock {
         false
     }
 
-    fn consume_pattern<'a>(&self, path: &'a str) -> Option<&'a str> {
+    /// Attempt to consume this block's pattern from the start of `path`.
+    /// On success returns the unconsumed remainder plus any `{var}` captures.
+    fn consume_pattern<'a>(&self, path: &'a str) -> Option<(&'a str, HashMap<String, String>)> {
         let pattern_segments: Vec<&str> = self
             .path_pattern
             .split('/')
@@ -78,21 +181,24 @@ impl MatchBlock {
             return None;
         }
 
-        // Check segments
+        let mut captured = HashMap::new();
+
         for (i, p_seg) in pattern_segments.iter().enumerate() {
             let doc_seg = path_segments[i];
 
             if p_seg.starts_with('{') && p_seg.ends_with('}') {
-                if p_seg.contains("=**") {
-                    // Recursive wildcard: Matches everything remaining.
-                    // If this is the last pattern segment, we return "" as remainder (conceptually consumed all relevant for this block? Or matches rest?)
-                    // In Firestore: match /{document=**} means document variable captures the REST of path.
-                    // So we successfully match ALL of it.
-                    // Remainder should be empty to trigger "exact match" allows?
-                    // Yes. And we need to support sub-matches? Rarely used with **.
-                    return Some("");
+                let inner = &p_seg[1..p_seg.len() - 1];
+                if let Some(name) = inner.strip_suffix("=**") {
+                    // Recursive wildcard: captures the rest of the path and
+                    // consumes everything.
+                    let rest = path_segments[i..].join("/");
+                    if !name.is_empty() {
+                        captured.insert(name.to_string(), rest);
+                    }
+                    return Some(("", captured));
                 }
-                // Variable match: Matches any single segment
+                // Single-segment variable
+                captured.insert(inner.to_string(), doc_seg.to_string());
                 continue;
             }
 
@@ -101,30 +207,9 @@ impl MatchBlock {
             }
         }
 
-        // Reconstruct remainder
-        // Skip the consumed segments.
-        // We need to find where the consumed part ended in the original string?
-        // Or simpler: rejoin the remaining segments.
-        // But rejoining allocates. We want &str.
-        // Let's approximate:
-        // We matched `pattern_segments.len()` segments.
-        // Total path segments available.
-        // If we matched all, remainder is the rest.
-
-        // Reconstructing from index is annoying with split.
-        // Let's iterate original string splitting?
-
+        // Compute the remainder: skip the first `pattern_segments.len()`
+        // non-empty segments of the original string.
         let consumed_count = pattern_segments.len();
-
-        // Find the byte offset of the Nth slash-separated segment end
-        let _ = path; // usage
-
-        // Simplification for M4: Reconstruct string and leak? No.
-        // Return byte index?
-        // Let's just use re-split assumption:
-        // Pass the substring starting after the Nth non-empty segment.
-
-        let mut current_matches = 0;
         let p_bytes = path.as_bytes();
         let mut i = 0;
 
@@ -133,53 +218,67 @@ impl MatchBlock {
             i += 1;
         }
 
-        let start_idx = i;
-
-        if consumed_count == 0 {
-            return Some(path);
-        }
-
-        while current_matches < consumed_count {
-            if i >= p_bytes.len() {
-                // If we ran out of string but matched segments, it means we consumed everything?
-                // But we checked len earlier.
-                break;
-            }
-            if p_bytes[i] == b'/' {
-                current_matches += 1;
-                while i < p_bytes.len() && p_bytes[i] == b'/' {
-                    i += 1;
-                } // skip multiple slashes
-            } else {
-                i += 1;
-            }
-        }
-
-        // Check if we finished the last segment
-        if current_matches < consumed_count {
-            // We didn't find N separators.
-            // That means the last segment goes to end of string?
-            // Example: path "a/b", consume 2.
-            // i goes to end. current_matches = 1 (sep after a).
-            // separator count is segments - 1.
-            // So if we consume N segments, we might pass N-1 separators.
-            // Correct logic: Scan past N segments.
-        }
-
-        // Let's restart scan
-        i = start_idx;
         for _ in 0..consumed_count {
-            // Scan one segment
             while i < p_bytes.len() && p_bytes[i] != b'/' {
                 i += 1;
             }
-            // Consumed one segment.
-            // Scan past separators
             while i < p_bytes.len() && p_bytes[i] == b'/' {
                 i += 1;
             }
         }
 
-        Some(&path[i..])
+        Some((&path[i..], captured))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx(uid: Option<&str>) -> RequestContext {
+        RequestContext {
+            auth_uid: uid.map(String::from),
+        }
+    }
+
+    #[test]
+    fn auth_null_checks() {
+        let cond = Condition::Ne(Operand::Auth, Operand::Null);
+        assert!(cond.evaluate(&ctx(Some("u1")), &HashMap::new()));
+        assert!(!cond.evaluate(&ctx(None), &HashMap::new()));
+    }
+
+    #[test]
+    fn uid_matches_path_variable() {
+        let cond = Condition::Eq(Operand::AuthUid, Operand::Var("userId".into()));
+        let mut vars = HashMap::new();
+        vars.insert("userId".to_string(), "alice".to_string());
+
+        assert!(cond.evaluate(&ctx(Some("alice")), &vars));
+        assert!(!cond.evaluate(&ctx(Some("bob")), &vars));
+        assert!(!cond.evaluate(&ctx(None), &vars));
+    }
+
+    #[test]
+    fn missing_variable_denies_both_eq_and_ne() {
+        let vars = HashMap::new();
+        let eq = Condition::Eq(Operand::AuthUid, Operand::Var("nope".into()));
+        let ne = Condition::Ne(Operand::AuthUid, Operand::Var("nope".into()));
+        assert!(!eq.evaluate(&ctx(Some("alice")), &vars));
+        assert!(!ne.evaluate(&ctx(Some("alice")), &vars));
+    }
+
+    #[test]
+    fn read_write_umbrellas() {
+        let ops = vec!["read".to_string()];
+        assert!(operation_covered(&ops, "get"));
+        assert!(operation_covered(&ops, "list"));
+        assert!(!operation_covered(&ops, "delete"));
+
+        let ops = vec!["write".to_string()];
+        assert!(operation_covered(&ops, "create"));
+        assert!(operation_covered(&ops, "update"));
+        assert!(operation_covered(&ops, "delete"));
+        assert!(!operation_covered(&ops, "get"));
     }
 }

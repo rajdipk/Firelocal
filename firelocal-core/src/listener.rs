@@ -1,10 +1,10 @@
 use crate::index::QueryAst;
 use crate::model::Document;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-pub type SnapshotCallback = Box<dyn Fn(Vec<Document>) + Send + Sync>;
+pub type SnapshotCallback = Arc<dyn Fn(Vec<Document>) + Send + Sync>;
 
 struct ListenerEntry {
     query: QueryAst,
@@ -32,7 +32,7 @@ impl ListenerManager {
 
     pub fn register(&self, query: QueryAst, callback: SnapshotCallback) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        
+
         let mut listeners = match self.listeners.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -50,45 +50,33 @@ impl ListenerManager {
         listeners.remove(&id);
     }
 
-    /// Get a snapshot of all listeners without holding the lock during notification
+    /// Snapshot of registered listeners (id + query) taken under the lock.
     pub fn get_listener_snapshots(&self) -> Vec<(u64, QueryAst)> {
         let listeners = match self.listeners.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        
+
         listeners
             .iter()
             .map(|(id, entry)| (*id, entry.query.clone()))
             .collect()
     }
 
-    /// Notify a specific listener without holding the global lock
-    pub fn notify_single(&self, id: u64, docs: Vec<Document>) {
-        // Execute callback while holding the lock (simpler and safer)
-        let listeners = match self.listeners.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        
-        if let Some(entry) = listeners.get(&id) {
-            (entry.callback)(docs);
-        }
-    }
-
-    // Legacy methods for backward compatibility
-    pub fn get_listeners(&self) -> Vec<(u64, QueryAst)> {
-        let listeners = match self.listeners.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        listeners
-            .iter()
-            .map(|(id, entry)| (*id, entry.query.clone()))
-            .collect()
-    }
-
+    /// Invoke a listener's callback. The callback is cloned out under the
+    /// lock and invoked after releasing it, so a callback may safely
+    /// register or unregister listeners without deadlocking.
     pub fn notify(&self, id: u64, docs: Vec<Document>) {
-        self.notify_single(id, docs);
+        let callback = {
+            let listeners = match self.listeners.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            listeners.get(&id).map(|entry| entry.callback.clone())
+        };
+
+        if let Some(callback) = callback {
+            callback(docs);
+        }
     }
 }

@@ -76,10 +76,12 @@ impl From<FireLocalError> for io::Error {
             }
             FireLocalError::Validation(msg) => io::Error::new(io::ErrorKind::InvalidInput, msg),
             FireLocalError::Corruption(msg) => io::Error::new(io::ErrorKind::InvalidData, msg),
-            FireLocalError::RateLimitExceeded(msg) => io::Error::new(io::ErrorKind::WouldBlock, msg),
+            FireLocalError::RateLimitExceeded(msg) => {
+                io::Error::new(io::ErrorKind::WouldBlock, msg)
+            }
             FireLocalError::Network(msg) => io::Error::new(io::ErrorKind::ConnectionAborted, msg),
-            FireLocalError::Storage(msg) => io::Error::new(io::ErrorKind::Other, msg),
-            FireLocalError::Transaction(msg) => io::Error::new(io::ErrorKind::Other, msg),
+            FireLocalError::Storage(msg) => io::Error::other(msg),
+            FireLocalError::Transaction(msg) => io::Error::other(msg),
             FireLocalError::Security(msg) => io::Error::new(io::ErrorKind::PermissionDenied, msg),
             FireLocalError::Configuration(msg) => io::Error::new(io::ErrorKind::InvalidInput, msg),
             FireLocalError::Serialization(msg) => io::Error::new(io::ErrorKind::InvalidData, msg),

@@ -4,13 +4,10 @@ pub mod error;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ffi;
 pub mod field_value;
-pub mod health;
 pub mod index;
 pub mod listener;
-pub mod logging;
 pub mod model;
 pub mod rules;
-pub mod security;
 pub mod store;
 #[cfg(feature = "sync")]
 pub mod sync;
@@ -23,33 +20,63 @@ use crate::index::basic_index::BasicIndexProvider;
 use crate::index::{IndexProvider, QueryAst};
 use crate::listener::{ListenerManager, SnapshotCallback};
 use crate::model::Document;
+use crate::rules::ast::RequestContext;
 use crate::rules::RulesEngine;
 use crate::store::compaction::CompactionStats;
-use crate::store::io::{StdStorage, Storage};
-use crate::store::memtable::Memtable;
+use crate::store::io::{FileLock, StdStorage, Storage};
+use crate::store::memtable::{Entry, LookupResult, Memtable};
 use crate::store::sst::{SstBuilder, SstReader, SstSearchResult};
-use crate::store::wal::WriteAheadLog;
-#[cfg(all(feature = "sync", not(target_arch = "wasm32")))]
-use crate::sync::{MockRemoteStore, RemoteStore, SyncManager};
-use crate::transaction::{execute_batch_operation, WriteBatch};
-use anyhow::Result;
-use std::collections::HashMap;
+use crate::store::wal::{WalOp, WalRecord, WriteAheadLog};
+#[cfg(feature = "sync")]
+use crate::sync::{RemoteStore, SyncManager};
+use crate::transaction::{BatchOperation, Transaction, WriteBatch};
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// Flush the memtable to an SST once it grows past this many bytes.
+pub const DEFAULT_MEMTABLE_FLUSH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum operations per write batch.
+pub const MAX_BATCH_OPERATIONS: usize = 1000;
+/// Maximum total payload bytes per write batch.
+pub const MAX_BATCH_DATA_BYTES: usize = 100 * 1024 * 1024;
+
+struct SstHandle<F: io::Read + io::Seek> {
+    path: PathBuf,
+    reader: Arc<Mutex<SstReader<F>>>,
+}
+
+/// Runtime statistics for monitoring.
+#[derive(Debug, Clone, Default)]
+pub struct DbStats {
+    pub memtable_entries: usize,
+    pub memtable_bytes: usize,
+    pub sst_files: usize,
+    pub wal_bytes: u64,
+}
 
 pub struct FireLocal<S: Storage = StdStorage> {
     path: PathBuf,
     storage: Arc<S>,
     wal: WriteAheadLog<S>,
     memtable: Memtable,
-    ssts: Vec<Arc<std::sync::Mutex<SstReader<S::File>>>>,
+    ssts: Vec<SstHandle<S::File>>, // newest first
+    next_sst_seq: u64,
     index: Arc<dyn IndexProvider>,
     listeners: ListenerManager,
     rules: RulesEngine,
+    auth_uid: Option<String>,
+    versions: HashMap<String, u64>,
+    version_counter: u64,
+    memtable_flush_bytes: usize,
     #[cfg(feature = "sync")]
-    sync: SyncManager,
+    sync: Option<SyncManager>,
     config: Option<FireLocalConfig>,
+    // Held for the lifetime of this instance so a second process cannot
+    // open the same database directory and corrupt the WAL.
+    _db_lock: FileLock,
 }
 
 impl FireLocal<StdStorage> {
@@ -75,110 +102,107 @@ impl<S: Storage> FireLocal<S> {
 
         storage.create_dir_all(&path)?;
 
+        // Exclusive process lock, held until this instance is dropped.
+        let db_lock = storage
+            .try_lock_exclusive(&path.join("db"))?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "database at '{}' is locked by another process",
+                        path.display()
+                    ),
+                )
+            })?;
+
         let wal_path = path.join("wal.log");
         let wal = WriteAheadLog::open(storage.clone(), &wal_path)?;
 
-        let index = Arc::new(BasicIndexProvider::new());
-
+        // Replay the WAL into the memtable. Framing errors (CRC mismatch,
+        // truncated tail) end replay: everything after a torn write is
+        // unreliable.
         let mut memtable = Memtable::new();
-
-        // Replay WAL with file locking to prevent race conditions
-        let _wal_lock = storage.lock_exclusive(&wal_path)?;
-        
-        if let Ok(iter) = wal.iter() {
-            for entry in iter.flatten() {
-                if entry.is_empty() {
-                    continue;
+        for entry in wal.iter()? {
+            let data = match entry {
+                Ok(data) => data,
+                Err(e) => {
+                    log::warn!("WAL replay stopped at corrupt record: {e}");
+                    break;
                 }
-                let op = entry[0];
-                if entry.len() < 5 {
-                    continue;
-                }
-                let k_len = match entry[1..5].try_into() {
-                    Ok(bytes) => {
-                        let len = u32::from_le_bytes(bytes) as usize;
-                        // Add bounds checking to prevent memory exhaustion
-                        if len > 1024 * 1024 { // 1MB max key length
-                            eprintln!("WAL entry key too long: {} bytes", len);
-                            continue;
-                        }
-                        len
-                    },
-                    Err(_) => {
-                        eprintln!("Invalid WAL entry format: key length bytes");
-                        continue;
-                    }
-                };
-                if entry.len() < 5 + k_len {
-                    continue;
-                }
-                let key = String::from_utf8_lossy(&entry[5..5 + k_len]).to_string();
-
-                if op == 0 {
-                    // Put
-                    if entry.len() < 5 + k_len + 4 {
-                        continue;
-                    }
-                    let v_len_offset = 5 + k_len;
-                    let v_len = match entry[v_len_offset..v_len_offset + 4].try_into() {
-                        Ok(bytes) => {
-                            let len = u32::from_le_bytes(bytes) as usize;
-                            // Add bounds checking for value length
-                            if len > 100 * 1024 * 1024 { // 100MB max value length
-                                eprintln!("WAL entry value too long: {} bytes", len);
-                                continue;
-                            }
-                            len
-                        },
-                        Err(_) => {
-                            eprintln!("Invalid WAL entry format: value length bytes");
-                            continue;
-                        }
-                    };
-                    if entry.len() < v_len_offset + 4 + v_len {
-                        continue;
-                    }
-                    let value = entry[v_len_offset + 4..v_len_offset + 4 + v_len].to_vec();
-
-                    memtable.put(key.clone(), value);
-
-                    if let Ok(json_str) =
-                        std::str::from_utf8(&entry[v_len_offset + 4..v_len_offset + 4 + v_len])
-                    {
-                        if let Ok(doc) = Document::from_json(json_str) {
-                            let _ = index.on_put(&doc.path, &doc);
-                        }
-                    }
-                } else if op == 1 {
-                    // Delete
-                    memtable.delete(key.clone());
-                    let _ = index.on_delete(&key);
-                }
+            };
+            match WalRecord::decode(&data) {
+                Ok(record) => Self::apply_record_to_memtable(&mut memtable, record),
+                Err(e) => log::warn!("skipping undecodable WAL record: {e}"),
             }
         }
-        
-        // Lock is automatically released when wal_lock goes out of scope
 
-        // Load SSTs
-        let mut ssts = Vec::new();
+        // Load SSTs. Files are named by monotonically increasing sequence
+        // number; unparseable (legacy) names sort oldest by mtime.
+        let mut sst_files: Vec<(u64, std::time::SystemTime, PathBuf)> = Vec::new();
         if let Ok(entries) = storage.read_dir(&path) {
-            let mut sst_files = Vec::new();
             for (p, mtime) in entries {
-                if let Some(ext) = p.extension() {
-                    if ext == "sst" {
-                        sst_files.push((p, mtime));
+                match p.extension().and_then(|e| e.to_str()) {
+                    Some("sst") => {
+                        let seq = p
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(0);
+                        sst_files.push((seq, mtime, p));
                     }
-                }
-            }
-            // Sort by mtime descending (newest first)
-            sst_files.sort_by(|a, b| b.1.cmp(&a.1));
-
-            for (p, _) in sst_files {
-                if let Ok(reader) = SstReader::open(&*storage, p) {
-                    ssts.push(Arc::new(std::sync::Mutex::new(reader)));
+                    Some("tmp") => {
+                        // Leftover from an interrupted flush/compaction.
+                        let _ = storage.remove_file(&p);
+                    }
+                    _ => {}
                 }
             }
         }
+        // Oldest first for the index/version rebuild below.
+        sst_files.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        let next_sst_seq = sst_files.iter().map(|(s, _, _)| *s).max().unwrap_or(0) + 1;
+
+        let mut ssts_oldest_first = Vec::new();
+        for (_seq, _, p) in sst_files {
+            match SstReader::open(&*storage, &p) {
+                Ok(reader) => ssts_oldest_first.push(SstHandle {
+                    path: p,
+                    reader: Arc::new(Mutex::new(reader)),
+                }),
+                Err(e) => log::warn!("failed to open SST {}: {e}", p.display()),
+            }
+        }
+
+        // Rebuild the in-memory index and version map from all persisted
+        // state: SSTs oldest to newest, then the memtable (newest).
+        let index: Arc<dyn IndexProvider> = Arc::new(BasicIndexProvider::new());
+        let mut versions = HashMap::new();
+        let mut version_counter = 0u64;
+
+        for handle in &ssts_oldest_first {
+            let entries = match handle.reader.lock() {
+                Ok(mut reader) => reader.scan(),
+                Err(_) => continue,
+            };
+            match entries {
+                Ok(entries) => {
+                    for (key, entry) in entries {
+                        version_counter += 1;
+                        versions.insert(key.clone(), version_counter);
+                        Self::apply_entry_to_index(&*index, &key, &entry);
+                    }
+                }
+                Err(e) => log::warn!("failed to scan SST {}: {e}", handle.path.display()),
+            }
+        }
+        for (key, entry) in memtable.iter() {
+            version_counter += 1;
+            versions.insert(key.clone(), version_counter);
+            Self::apply_entry_to_index(&*index, key, entry);
+        }
+
+        let mut ssts = ssts_oldest_first;
+        ssts.reverse(); // newest first for reads
 
         Ok(Self {
             path,
@@ -186,23 +210,70 @@ impl<S: Storage> FireLocal<S> {
             wal,
             memtable,
             ssts,
+            next_sst_seq,
             index,
             listeners: ListenerManager::new(),
             rules: RulesEngine::new(),
+            auth_uid: None,
+            versions,
+            version_counter,
+            memtable_flush_bytes: DEFAULT_MEMTABLE_FLUSH_BYTES,
             #[cfg(feature = "sync")]
-            sync: SyncManager::new(Box::new(MockRemoteStore)),
+            sync: None,
             config: None,
+            _db_lock: db_lock,
         })
     }
 
-    // Allow swapping remote store
+    fn apply_record_to_memtable(memtable: &mut Memtable, record: WalRecord) {
+        match record {
+            WalRecord::Put { key, value } => memtable.put(key, value),
+            WalRecord::Delete { key } => memtable.delete(key),
+            WalRecord::Batch { ops } => {
+                for op in ops {
+                    match op {
+                        WalOp::Put { key, value } => memtable.put(key, value),
+                        WalOp::Delete { key } => memtable.delete(key),
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_entry_to_index(index: &dyn IndexProvider, key: &str, entry: &Entry) {
+        match entry {
+            Entry::Put(value) => match parse_doc(key, value) {
+                Some(doc) => {
+                    let _ = index.on_put(key, &doc);
+                }
+                None => {
+                    let _ = index.on_delete(key);
+                }
+            },
+            Entry::Delete => {
+                let _ = index.on_delete(key);
+            }
+        }
+    }
+
+    /// Configure a remote store for sync operations.
     #[cfg(feature = "sync")]
     pub fn set_remote_store(&mut self, remote: Box<dyn RemoteStore>) {
-        self.sync = SyncManager::new(remote);
+        self.sync = Some(SyncManager::new(remote));
+    }
+
+    /// Set the authenticated user for security-rules evaluation
+    /// (`request.auth.uid`). `None` means unauthenticated.
+    pub fn set_auth_uid(&mut self, uid: Option<String>) {
+        self.auth_uid = uid;
+    }
+
+    /// Change the memtable size threshold that triggers an automatic flush.
+    pub fn set_memtable_flush_bytes(&mut self, bytes: usize) {
+        self.memtable_flush_bytes = bytes.max(1);
     }
 
     pub fn load_rules(&mut self, rules_str: &str) -> io::Result<()> {
-        // Validate rules format
         validation::validate_rules(rules_str)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
 
@@ -217,8 +288,10 @@ impl<S: Storage> FireLocal<S> {
         }
 
         let full_path = format!("/databases/(default)/documents/{}", path);
-        let context: HashMap<String, String> = HashMap::new();
-        if self.rules.evaluate(&full_path, operation, &context) {
+        let ctx = RequestContext {
+            auth_uid: self.auth_uid.clone(),
+        };
+        if self.rules.evaluate(&full_path, operation, &ctx) {
             Ok(())
         } else {
             Err(io::Error::new(
@@ -232,138 +305,105 @@ impl<S: Storage> FireLocal<S> {
         }
     }
 
-    pub fn put(&mut self, key: String, value: Vec<u8>) -> io::Result<()> {
-        // Only validate the most basic requirements
-        if key.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Document path cannot be empty",
-            ));
-        }
-        validation::validate_path(&key)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-
-        if value.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Document data cannot be empty",
-            ));
-        }
-
-        // Skip strict JSON validation for better performance and flexibility
-        // Just check if it's valid UTF-8
-        if std::str::from_utf8(&value).is_err() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Document data must be valid UTF-8",
-            ));
-        }
-
-        // Skip rules check if no rules are loaded
-        if !self.rules.is_empty() {
-            if let Err(e) = self.check_rules(&key, "write") {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    e.to_string(),
-                ));
-            }
-        }
-
-        if let Ok(json_str) = std::str::from_utf8(&value) {
-            if let Ok(doc) = Document::from_json(json_str) {
-                let _ = self.index.on_put(&doc.path, &doc);
-            }
-        }
-
-        // Optimize WAL entry creation with pre-allocated buffer
-        let key_len = key.len();
-        let value_len = value.len();
-        let total_len = 1 + 4 + key_len + 4 + value_len;
-        
-        let mut entry = Vec::with_capacity(total_len);
-        entry.push(0u8);
-        entry.extend_from_slice(&(key_len as u32).to_le_bytes());
-        entry.extend_from_slice(key.as_bytes());
-        entry.extend_from_slice(&(value_len as u32).to_le_bytes());
-        entry.extend_from_slice(&value);
-
-        self.wal.append(&entry)?;
-        self.memtable.put(key, value);
-        self.notify_listeners();
-        Ok(())
+    fn bump_version(&mut self, key: &str) {
+        self.version_counter += 1;
+        self.versions.insert(key.to_string(), self.version_counter);
     }
 
-    pub fn delete(&mut self, key: String) -> io::Result<()> {
-        validation::validate_path(&key)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        self.check_rules(&key, "write")?;
-        let _ = self.index.on_delete(&key);
-
-        // Optimize WAL entry creation for delete
-        let key_len = key.len();
-        let total_len = 1 + 4 + key_len + 4;
-        
-        let mut entry = Vec::with_capacity(total_len);
-        entry.push(1u8);
-        entry.extend_from_slice(&(key_len as u32).to_le_bytes());
-        entry.extend_from_slice(key.as_bytes());
-        entry.extend_from_slice(&0u32.to_le_bytes());
-
-        self.wal.append(&entry)?;
-        self.memtable.delete(key);
-        self.notify_listeners();
-        Ok(())
+    pub(crate) fn version_of(&self, key: &str) -> Option<u64> {
+        self.versions.get(key).copied()
     }
 
-    pub fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
-        if let Err(e) = self.check_rules(key, "read") {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("Security rules check failed for read operation on '{}': {}", key, e)
-            ));
-        }
-        
-        // Memtable check
-        if let Some(val) = self.memtable.get(key) {
-            return Ok(Some(val.to_vec()));
+    /// Read without a rules check. Used internally (rules transforms,
+    /// existence checks) — never exposed.
+    fn raw_get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+        match self.memtable.lookup(key) {
+            LookupResult::Value(val) => return Ok(Some(val.to_vec())),
+            // A tombstone shadows any older value in the SSTs.
+            LookupResult::Tombstone => return Ok(None),
+            LookupResult::Missing => {}
         }
 
         // SST check (newest first)
-        for sst_mutex in &self.ssts {
-            let mut sst = match sst_mutex.lock() {
+        for handle in &self.ssts {
+            let mut sst = match handle.reader.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => {
-                    eprintln!("SST mutex poisoned, attempting recovery");
+                    log::warn!("SST mutex poisoned, validating integrity before reuse");
                     let mut guard = poisoned.into_inner();
-                    
-                    // Validate SST data integrity after recovery
                     if let Err(e) = guard.validate_integrity() {
-                        eprintln!("SST data validation failed after recovery: {}", e);
-                        continue; // Skip corrupted SST
+                        log::error!("SST {} failed validation: {e}", handle.path.display());
+                        continue;
                     }
-                    
                     guard
                 }
             };
-            match sst.get(key) {
-                Ok(SstSearchResult::Found(val)) => {
-                    // Validate retrieved data
-                    if val.is_empty() {
-                        eprintln!("SST returned empty data for key: {}", key);
-                        continue;
-                    }
-                    return Ok(Some(val));
-                },
-                Ok(SstSearchResult::Deleted) => return Ok(None),
-                Ok(SstSearchResult::NotFound) | Err(_) => continue,
+            match sst.get(key)? {
+                SstSearchResult::Found(val) => return Ok(Some(val)),
+                SstSearchResult::Deleted => return Ok(None),
+                SstSearchResult::NotFound => continue,
             }
         }
 
         Ok(None)
     }
 
+    fn raw_exists(&self, key: &str) -> bool {
+        matches!(self.raw_get(key), Ok(Some(_)))
+    }
+
+    pub fn get(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+        self.check_rules(key, "get")?;
+        self.raw_get(key)
+    }
+
+    pub fn put(&mut self, key: String, value: Vec<u8>) -> io::Result<()> {
+        validation::validate_path(&key)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        validation::validate_data_size(&value)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        validation::validate_json(&value)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+
+        let operation = if self.raw_exists(&key) {
+            "update"
+        } else {
+            "create"
+        };
+        self.check_rules(&key, operation)?;
+
+        // Durability first: index/memtable are only updated after the WAL
+        // append succeeds.
+        self.wal.append_record(&WalRecord::Put {
+            key: key.clone(),
+            value: value.clone(),
+        })?;
+
+        Self::apply_entry_to_index(&*self.index, &key, &Entry::Put(value.clone()));
+        self.memtable.put(key.clone(), value);
+        self.bump_version(&key);
+
+        self.notify_listeners();
+        self.maybe_auto_flush()
+    }
+
+    pub fn delete(&mut self, key: String) -> io::Result<()> {
+        validation::validate_path(&key)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        self.check_rules(&key, "delete")?;
+
+        self.wal
+            .append_record(&WalRecord::Delete { key: key.clone() })?;
+
+        let _ = self.index.on_delete(&key);
+        self.memtable.delete(key.clone());
+        self.bump_version(&key);
+
+        self.notify_listeners();
+        self.maybe_auto_flush()
+    }
+
     pub fn query(&self, q: &QueryAst) -> io::Result<Vec<Document>> {
-        // Assume list permissions handled by collection rule (not impl in M4) or per-doc.
         let paths = self
             .index
             .query(q)
@@ -371,22 +411,29 @@ impl<S: Storage> FireLocal<S> {
 
         let mut docs = Vec::new();
         for path in paths {
-            match self.get(&path) {
-                Ok(Some(bytes)) => {
-                    if let Ok(s) = std::str::from_utf8(&bytes) {
-                        if let Ok(doc) = Document::from_json(s) {
-                            docs.push(doc);
-                        }
-                    }
-                }
-                Ok(None) => {
-                    // Document not found or deleted, skip
-                    continue;
-                }
+            // Per-document rules check with the `list` operation; documents
+            // the caller may not list are filtered out, not errors.
+            if self.check_rules(&path, "list").is_err() {
+                continue;
+            }
+            let bytes = match self.raw_get(&path) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => continue,
                 Err(e) => {
-                    // Security violation or other error, skip and continue
-                    eprintln!("Error querying document '{}': {}", path, e);
+                    log::warn!("error reading document '{path}' during query: {e}");
                     continue;
+                }
+            };
+            if let Some(doc) = parse_doc(&path, &bytes) {
+                // Post-filter with the actual predicate: the index may
+                // over-approximate for non-Equal operators, and this also
+                // protects correctness if the index ever lags a write.
+                if doc
+                    .fields
+                    .get(&q.field)
+                    .is_some_and(|v| q.operator.matches(v))
+                {
+                    docs.push(doc);
                 }
             }
         }
@@ -401,11 +448,12 @@ impl<S: Storage> FireLocal<S> {
         id
     }
 
+    pub fn unlisten(&mut self, id: u64) {
+        self.listeners.unregister(id);
+    }
+
     fn notify_listeners(&self) {
-        // Get listener snapshots without holding locks during notification
         let listener_snapshots = self.listeners.get_listener_snapshots();
-        
-        // Notify each listener independently to prevent deadlocks
         for (id, query) in listener_snapshots {
             if let Ok(docs) = self.query(&query) {
                 self.listeners.notify(id, docs);
@@ -415,59 +463,89 @@ impl<S: Storage> FireLocal<S> {
 
     // Sync Operations
     #[cfg(feature = "sync")]
+    fn sync_manager(&self) -> io::Result<&SyncManager> {
+        self.sync.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no remote store configured; call set_remote_store() before syncing",
+            )
+        })
+    }
+
+    #[cfg(feature = "sync")]
     pub fn sync_push(&self, key: &str) -> io::Result<()> {
+        let sync = self.sync_manager()?;
         match self.get(key) {
-            Ok(Some(bytes)) => {
-                if let Ok(s) = std::str::from_utf8(&bytes) {
-                    if let Ok(doc) = Document::from_json(s) {
-                        self.sync.push(&doc).map_err(io::Error::other)?;
-                        return Ok(());
-                    }
-                }
-                Err(io::Error::new(
+            Ok(Some(bytes)) => match parse_doc(key, &bytes) {
+                Some(doc) => sync.push(&doc).map_err(io::Error::other),
+                None => Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("Document '{}' contains invalid JSON data", key),
-                ))
-            }
+                )),
+            },
             Ok(None) => Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("Document '{}' not found", key),
             )),
-            Err(e) => Err(e), // Propagate security or other errors
+            Err(e) => Err(e),
         }
     }
 
     #[cfg(feature = "sync")]
     pub fn sync_pull(&mut self, key: &str) -> io::Result<()> {
-        if let Ok(Some(doc)) = self.sync.pull(key).map_err(io::Error::other) {
-            // We pulled a doc. Write it to local.
-            // Bypass check_rules? "Admin" action? Or enforce "write"?
-            // Syncing usually implies authoritative source, so maybe bypass?
-            // But for safety, let's just use put().
+        let doc = self
+            .sync_manager()?
+            .pull(key)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Remote document '{}' not found during sync pull", key),
+                )
+            })?;
 
-            let bytes = doc
-                .to_json()
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-                .into_bytes();
-            // We need to call put, but get() above took &self. pull took &self.
-            // put needs &mut self.
-            // We are in &mut self method.
-            self.put(doc.path, bytes)?;
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("Remote document '{}' not found during sync pull", key),
-            ))
-        }
+        let bytes = doc
+            .to_json()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+            .into_bytes();
+        self.put(doc.path, bytes)
     }
 
+    /// Flush the memtable to a new SST file, then truncate the WAL and clear
+    /// the memtable. No-op when the memtable is empty.
     pub fn flush(&mut self) -> io::Result<()> {
-        let uuid = uuid::Uuid::new_v4();
-        let sst_path = self.path.join(format!("{}.sst", uuid));
+        if self.memtable.is_empty() {
+            return Ok(());
+        }
 
-        let builder = SstBuilder::new(&*self.storage, sst_path)?;
-        builder.build(&self.memtable)?;
+        let seq = self.next_sst_seq;
+        let tmp_path = self.path.join(format!("{seq:020}.sst.tmp"));
+        let final_path = self.path.join(format!("{seq:020}.sst"));
+
+        let builder = SstBuilder::new(&*self.storage, &tmp_path)?;
+        builder.build(&self.memtable)?; // flushes + fsyncs
+        self.storage.rename(&tmp_path, &final_path)?;
+
+        let reader = SstReader::open(&*self.storage, &final_path)?;
+        self.ssts.insert(
+            0,
+            SstHandle {
+                path: final_path,
+                reader: Arc::new(Mutex::new(reader)),
+            },
+        );
+        self.next_sst_seq = seq + 1;
+
+        // The memtable is durable in the SST now; the WAL can be discarded.
+        self.wal.truncate()?;
+        self.memtable.clear();
+        Ok(())
+    }
+
+    fn maybe_auto_flush(&mut self) -> io::Result<()> {
+        if self.memtable.size_approx() >= self.memtable_flush_bytes {
+            self.flush()?;
+        }
         Ok(())
     }
 
@@ -476,92 +554,223 @@ impl<S: Storage> FireLocal<S> {
         WriteBatch::new()
     }
 
-    /// Helper to extract path from batch operation
-    fn get_operation_path(&self, op: &crate::transaction::BatchOperation) -> Option<String> {
-        match op {
-            crate::transaction::BatchOperation::Set { path, .. } => Some(path.clone()),
-            crate::transaction::BatchOperation::Update { path, .. } => Some(path.clone()),
-            crate::transaction::BatchOperation::Delete { path } => Some(path.clone()),
+    /// Commit a write batch atomically: all operations are written as a
+    /// single CRC-framed WAL record, so after a crash either every operation
+    /// is replayed or none is.
+    pub fn commit_batch(&mut self, batch: &WriteBatch) -> io::Result<()> {
+        if batch.len() > MAX_BATCH_OPERATIONS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Batch size {} exceeds maximum {}",
+                    batch.len(),
+                    MAX_BATCH_OPERATIONS
+                ),
+            ));
         }
+
+        let total_data_size: usize = batch.operations().iter().map(|op| op.data_len()).sum();
+        if total_data_size > MAX_BATCH_DATA_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Batch data size {}MB exceeds maximum {}MB",
+                    total_data_size / (1024 * 1024),
+                    MAX_BATCH_DATA_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
+
+        self.apply_write_ops(batch.operations())
     }
 
-    /// Commit a write batch atomically
-    pub fn commit_batch(&mut self, batch: &WriteBatch) -> Result<()> {
-        // Validate batch size to prevent memory exhaustion
-        const MAX_BATCH_SIZE: usize = 1000; // Maximum operations per batch
-        const MAX_BATCH_DATA_SIZE: usize = 100 * 1024 * 1024; // 100MB total data
-
-        if batch.len() > MAX_BATCH_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Batch size {} exceeds maximum {}", batch.len(), MAX_BATCH_SIZE)
-            ).into());
+    /// Validate and atomically apply a set of write operations.
+    fn apply_write_ops(&mut self, ops: &[BatchOperation]) -> io::Result<()> {
+        if ops.is_empty() {
+            return Ok(());
         }
 
-        // Calculate total data size
-        let total_data_size: usize = batch.operations()
-            .iter()
-            .map(|op| {
-                match op {
-                    crate::transaction::BatchOperation::Set { data, .. } => data.len(),
-                    crate::transaction::BatchOperation::Update { data, .. } => data.len(),
-                    crate::transaction::BatchOperation::Delete { .. } => 0,
+        // Validate everything before writing anything.
+        for op in ops {
+            let path = op.path();
+            validation::validate_path(path)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+
+            match op {
+                BatchOperation::Set { data, .. } => {
+                    validation::validate_data_size(data)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+                    validation::validate_json(data)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                    let operation = if self.raw_exists(path) {
+                        "update"
+                    } else {
+                        "create"
+                    };
+                    self.check_rules(path, operation)?;
                 }
-            })
-            .sum();
-
-        if total_data_size > MAX_BATCH_DATA_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Batch data size {}MB exceeds maximum {}MB", 
-                    total_data_size / (1024 * 1024), 
-                    MAX_BATCH_DATA_SIZE / (1024 * 1024))
-            ).into());
-        }
-
-        // Validate all operations first
-        for op in batch.operations() {
-            if let Some(path) = self.get_operation_path(op) {
-                validation::validate_path(&path)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-
-                let op_type = match op {
-                    crate::transaction::BatchOperation::Delete { .. } => "write",
-                    _ => "write",
-                };
-
-                self.check_rules(&path, op_type)?;
+                BatchOperation::Update { data, .. } => {
+                    validation::validate_data_size(data)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+                    validation::validate_json(data)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                    self.check_rules(path, "update")?;
+                }
+                BatchOperation::Delete { .. } => {
+                    self.check_rules(path, "delete")?;
+                }
             }
         }
 
-        for op in batch.operations() {
-            execute_batch_operation(
-                op,
-                &mut self.wal,
-                &mut self.memtable,
-                Some(batch.batch_id().to_string()),
-            )?;
+        // One WAL record for the whole batch: atomic on replay.
+        let wal_ops: Vec<WalOp> = ops.iter().map(|op| op.to_wal_op()).collect();
+        self.wal.append_record(&WalRecord::Batch { ops: wal_ops })?;
+
+        for op in ops {
+            match op {
+                BatchOperation::Set { path, data } | BatchOperation::Update { path, data } => {
+                    Self::apply_entry_to_index(&*self.index, path, &Entry::Put(data.clone()));
+                    self.memtable.put(path.clone(), data.clone());
+                    self.bump_version(path);
+                }
+                BatchOperation::Delete { path } => {
+                    let _ = self.index.on_delete(path);
+                    self.memtable.delete(path.clone());
+                    self.bump_version(path);
+                }
+            }
         }
+
         self.notify_listeners();
-        Ok(())
+        self.maybe_auto_flush()
     }
 
-    /// Run compaction to merge SST files and remove tombstones
-    pub fn compact(&self) -> Result<CompactionStats> {
-        // Compactor also needs storage injection.
-        // For M4/M5 we can stub this or update Compactor too.
-        // let compactor = Compactor::new(self.path.clone());
-        // compactor.compact()
-        // TODO: Update Compactor to use Storage trait
-        Ok(CompactionStats {
-            files_before: 0,
-            files_after: 0,
-            entries_before: 0,
-            entries_after: 0,
-            size_before: 0,
-            size_after: 0,
-            tombstones_removed: 0,
-        })
+    /// Run a read-write transaction with optimistic concurrency control.
+    /// The closure may be executed multiple times: if any document read
+    /// inside the transaction changes before commit, the transaction retries
+    /// (up to `max_attempts`). All writes commit atomically.
+    pub fn run_transaction<T, F>(&mut self, max_attempts: u32, f: F) -> io::Result<T>
+    where
+        F: Fn(&mut Transaction<'_, S>) -> io::Result<T>,
+    {
+        let attempts = max_attempts.max(1);
+        for _ in 0..attempts {
+            let (result, reads, writes) = {
+                let mut txn = Transaction::new(&*self);
+                let result = f(&mut txn)?;
+                let (reads, writes) = txn.into_parts();
+                (result, reads, writes)
+            };
+
+            let unchanged = reads
+                .iter()
+                .all(|(path, version)| self.version_of(path) == *version);
+            if !unchanged {
+                continue;
+            }
+
+            self.apply_write_ops(&writes)?;
+            return Ok(result);
+        }
+
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("transaction aborted after {attempts} attempts due to write conflicts"),
+        ))
+    }
+
+    /// Merge all SST files into one, dropping tombstones and superseded
+    /// versions. The memtable is flushed first so the result reflects all
+    /// writes.
+    pub fn compact(&mut self) -> io::Result<CompactionStats> {
+        self.flush()?;
+
+        let mut stats = CompactionStats {
+            files_before: self.ssts.len(),
+            ..Default::default()
+        };
+
+        if self.ssts.is_empty() {
+            return Ok(stats);
+        }
+
+        for handle in &self.ssts {
+            stats.size_before += self.file_size(&handle.path)?;
+        }
+
+        // Merge oldest -> newest so newer entries win.
+        let mut merged: BTreeMap<String, Entry> = BTreeMap::new();
+        for handle in self.ssts.iter().rev() {
+            let mut reader = handle
+                .reader
+                .lock()
+                .map_err(|_| io::Error::other("SST lock poisoned during compaction"))?;
+            for (key, entry) in reader.scan()? {
+                stats.entries_before += 1;
+                merged.insert(key, entry);
+            }
+        }
+
+        // After a full merge no older layer remains, so tombstones and the
+        // history they shadow can be dropped.
+        let before_retain = merged.len();
+        merged.retain(|_, entry| matches!(entry, Entry::Put(_)));
+        stats.tombstones_removed = before_retain - merged.len();
+        stats.entries_after = merged.len();
+
+        let old_files: Vec<PathBuf> = self.ssts.iter().map(|h| h.path.clone()).collect();
+
+        if merged.is_empty() {
+            self.ssts.clear();
+            for path in &old_files {
+                if let Err(e) = self.storage.remove_file(path) {
+                    log::warn!("failed to remove compacted SST {}: {e}", path.display());
+                }
+            }
+            return Ok(stats);
+        }
+
+        let seq = self.next_sst_seq;
+        let tmp_path = self.path.join(format!("{seq:020}.sst.tmp"));
+        let final_path = self.path.join(format!("{seq:020}.sst"));
+
+        let builder = SstBuilder::new(&*self.storage, &tmp_path)?;
+        builder.build_from_iter(merged.iter())?;
+        self.storage.rename(&tmp_path, &final_path)?;
+        self.next_sst_seq = seq + 1;
+
+        let reader = SstReader::open(&*self.storage, &final_path)?;
+        stats.size_after = self.file_size(&final_path)?;
+        stats.files_after = 1;
+
+        self.ssts = vec![SstHandle {
+            path: final_path,
+            reader: Arc::new(Mutex::new(reader)),
+        }];
+
+        // New file is durable; old files can go.
+        for path in &old_files {
+            if let Err(e) = self.storage.remove_file(path) {
+                log::warn!("failed to remove compacted SST {}: {e}", path.display());
+            }
+        }
+
+        Ok(stats)
+    }
+
+    fn file_size(&self, path: &std::path::Path) -> io::Result<u64> {
+        let mut file = self.storage.open(path)?;
+        file.seek(io::SeekFrom::End(0))
+    }
+
+    /// Runtime statistics: real numbers, not placeholders.
+    pub fn stats(&self) -> DbStats {
+        DbStats {
+            memtable_entries: self.memtable.len(),
+            memtable_bytes: self.memtable.size_approx(),
+            sst_files: self.ssts.len(),
+            wal_bytes: self.file_size(&self.path.join("wal.log")).unwrap_or(0),
+        }
     }
 
     /// Put with FieldValue support
@@ -570,27 +779,17 @@ impl<S: Storage> FireLocal<S> {
         key: String,
         mut data: serde_json::Map<String, serde_json::Value>,
     ) -> io::Result<()> {
-        // Get existing document for FieldValue processing
-        let existing_data = match self.get(&key) {
-            Ok(Some(bytes)) => {
-                std::str::from_utf8(&bytes).ok().and_then(|s| {
-                    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(s).ok()
-                })
-            }
-            Ok(None) => None,
-            Err(e) => {
-                // If there's a security error getting the document, we can't process field values
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("Cannot access document '{}' for field value processing: {}", key, e)
-                ));
-            }
-        };
+        // FieldValue transforms are a server-side concern: read the current
+        // document without a rules check; the write itself is rules-checked
+        // by `put`.
+        let existing_data = self.raw_get(&key)?.and_then(|bytes| {
+            std::str::from_utf8(&bytes).ok().and_then(|s| {
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(s).ok()
+            })
+        });
 
-        // Process FieldValue operations
         process_field_values(&mut data, existing_data.as_ref());
 
-        // Convert to JSON and put
         let json_str = serde_json::to_string(&data)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
@@ -602,3 +801,36 @@ impl<S: Storage> FireLocal<S> {
         self.config.as_ref()
     }
 }
+
+/// Interpret stored bytes as a queryable document.
+///
+/// Two layouts are supported:
+/// - the envelope form `{"path": <path>, "fields": {...}}` (matching `path`)
+/// - any plain JSON object, whose top-level keys become the fields
+///
+/// Non-object JSON (arrays, scalars) is stored fine but is not queryable.
+pub fn parse_doc(path: &str, bytes: &[u8]) -> Option<Document> {
+    let s = std::str::from_utf8(bytes).ok()?;
+    let value: serde_json::Value = serde_json::from_str(s).ok()?;
+    let obj = value.as_object()?;
+
+    if let (Some(serde_json::Value::String(p)), Some(serde_json::Value::Object(fields))) =
+        (obj.get("path"), obj.get("fields"))
+    {
+        if p == path {
+            return Some(Document {
+                path: path.to_string(),
+                fields: fields.clone(),
+                version: obj.get("version").and_then(|v| v.as_u64()).unwrap_or(0),
+            });
+        }
+    }
+
+    Some(Document {
+        path: path.to_string(),
+        fields: obj.clone(),
+        version: 0,
+    })
+}
+
+use std::io::Seek as _;

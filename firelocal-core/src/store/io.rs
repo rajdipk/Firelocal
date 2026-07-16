@@ -5,15 +5,23 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-/// File lock for exclusive access
+/// File lock for exclusive access. For `StdStorage` this holds an OS-level
+/// advisory lock that is released when the lock is dropped. Storage backends
+/// without real file locking (in-memory, WASM) use a no-op lock.
 pub struct FileLock {
-    _file: File,
+    _file: Option<File>,
 }
 
 impl FileLock {
-    /// Create a new file lock
+    /// Create a new file lock backed by an OS file handle
     fn new(file: File) -> Self {
-        Self { _file: file }
+        Self { _file: Some(file) }
+    }
+
+    /// A lock that guards nothing. Used by storage backends that are private
+    /// to a single process (e.g. in-memory storage, WASM).
+    fn noop() -> Self {
+        Self { _file: None }
     }
 }
 
@@ -34,7 +42,7 @@ pub trait Storage: Send + Sync + 'static {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     fn exists(&self, path: &Path) -> bool;
     fn create_dir_all(&self, path: &Path) -> io::Result<()>;
-    
+
     /// Acquire an exclusive lock on a file for critical operations
     fn lock_exclusive(&self, path: &Path) -> io::Result<FileLock>;
     /// Try to acquire an exclusive lock without blocking
@@ -132,9 +140,10 @@ impl Storage for StdStorage {
         let lock_path = path.with_extension("lock");
         let file = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .write(true)
             .open(&lock_path)?;
-        
+
         // Use flock on Unix systems
         #[cfg(unix)]
         {
@@ -145,16 +154,16 @@ impl Storage for StdStorage {
                 return Err(io::Error::last_os_error());
             }
         }
-        
+
         // For Windows, we'd use LockFileEx
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::Storage::FileSystem::LockFileEx;
             use windows_sys::Win32::Storage::FileSystem::LOCKFILE_EXCLUSIVE_LOCK;
-            
+
             let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
-            let result = unsafe { 
+            let result = unsafe {
                 LockFileEx(
                     handle,
                     LOCKFILE_EXCLUSIVE_LOCK,
@@ -168,7 +177,7 @@ impl Storage for StdStorage {
                 return Err(io::Error::last_os_error());
             }
         }
-        
+
         Ok(FileLock::new(file))
     }
 
@@ -176,9 +185,10 @@ impl Storage for StdStorage {
         let lock_path = path.with_extension("lock");
         let file = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .write(true)
             .open(&lock_path)?;
-        
+
         // Use non-blocking flock on Unix systems
         #[cfg(unix)]
         {
@@ -193,16 +203,16 @@ impl Storage for StdStorage {
                 return Err(error);
             }
         }
-        
+
         // For Windows, we'd use LockFileEx with non-blocking flag
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::Storage::FileSystem::LockFileEx;
             use windows_sys::Win32::Storage::FileSystem::LOCKFILE_EXCLUSIVE_LOCK;
-            
+
             let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
-            let result = unsafe { 
+            let result = unsafe {
                 LockFileEx(
                     handle,
                     LOCKFILE_EXCLUSIVE_LOCK,
@@ -214,13 +224,14 @@ impl Storage for StdStorage {
             };
             if result == 0 {
                 let error = io::Error::last_os_error();
-                if error.raw_os_error() == Some(33) { // ERROR_LOCK_VIOLATION
+                if error.raw_os_error() == Some(33) {
+                    // ERROR_LOCK_VIOLATION
                     return Ok(None);
                 }
                 return Err(error);
             }
         }
-        
+
         Ok(Some(FileLock::new(file)))
     }
 }
@@ -357,6 +368,32 @@ impl MemoryStorage {
             },
         }
     }
+
+    /// Serialize every file into a portable snapshot. Lets embedders (e.g.
+    /// the WASM binding) persist an in-memory database externally.
+    pub fn dump(&self) -> Vec<(PathBuf, Vec<u8>)> {
+        let files = self.fs.files.lock().unwrap();
+        files
+            .iter()
+            .map(|(p, data)| (p.clone(), data.lock().unwrap().content.clone()))
+            .collect()
+    }
+
+    /// Restore files from a snapshot produced by `dump`, replacing any
+    /// existing contents.
+    pub fn restore(&self, snapshot: Vec<(PathBuf, Vec<u8>)>) {
+        let mut files = self.fs.files.lock().unwrap();
+        files.clear();
+        for (path, content) in snapshot {
+            files.insert(
+                path,
+                Arc::new(Mutex::new(MemFileData {
+                    content,
+                    mtime: SystemTime::now(),
+                })),
+            );
+        }
+    }
 }
 
 impl Storage for MemoryStorage {
@@ -421,22 +458,14 @@ impl Storage for MemoryStorage {
         Ok(()) // "Folders" are implicit in mem fs
     }
 
-    fn lock_exclusive(&self, path: &Path) -> io::Result<FileLock> {
-        // For memory storage, we can't use real file locks
-        // Create a dummy lock file in memory
-        let lock_path = path.with_extension("lock");
-        let _file = self.create(&lock_path)?;
-        let _file = self.open(&lock_path)?;
-        Ok(FileLock::new(std::fs::File::create("/dev/null").unwrap()))
+    fn lock_exclusive(&self, _path: &Path) -> io::Result<FileLock> {
+        // A MemoryStorage instance is private to the process that created it,
+        // so cross-process locking is meaningless. Must not touch std::fs:
+        // this backend is the one used on wasm32 where fs is unavailable.
+        Ok(FileLock::noop())
     }
 
-    fn try_lock_exclusive(&self, path: &Path) -> io::Result<Option<FileLock>> {
-        // For memory storage, check if lock file exists
-        let lock_path = path.with_extension("lock");
-        if self.exists(&lock_path) {
-            Ok(None)
-        } else {
-            self.lock_exclusive(path).map(Some)
-        }
+    fn try_lock_exclusive(&self, _path: &Path) -> io::Result<Option<FileLock>> {
+        Ok(Some(FileLock::noop()))
     }
 }

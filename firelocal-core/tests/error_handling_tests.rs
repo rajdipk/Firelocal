@@ -116,7 +116,10 @@ fn test_get_nonexistent_document() {
 
     // Get nonexistent document
     let result = db.get("nonexistent/path");
-    assert!(result.unwrap().is_none(), "Nonexistent document should return None");
+    assert!(
+        result.unwrap().is_none(),
+        "Nonexistent document should return None"
+    );
 
     // Cleanup
     let _ = fs::remove_dir_all(test_dir);
@@ -161,9 +164,9 @@ fn test_batch_with_permission_denied() {
     "#;
     db.load_rules(rules).expect("Failed to load rules");
 
-    // Create batch with operations
+    // Create batch with operations (valid JSON so the failure comes from rules)
     let mut batch = db.batch();
-    batch.set("users/alice".to_string(), b"data".to_vec());
+    batch.set("users/alice".to_string(), br#"{"d":1}"#.to_vec());
 
     // Commit should fail due to permissions
     let result = db.commit_batch(&batch);

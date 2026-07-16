@@ -9,7 +9,9 @@ fn test_rules_parser_and_enforcement() {
     let mut db = FireLocal::new(path).unwrap();
 
     // 1. Default: Allow all (dev mode) when no rules are loaded
-    assert!(db.put("any/path".to_string(), b"data".to_vec()).is_ok());
+    assert!(db
+        .put("any/path".to_string(), br#"{"d":1}"#.to_vec())
+        .is_ok());
 
     // 2. Load rules: Allow read, write to /users/{uid}
     let rules = r#"
@@ -26,15 +28,17 @@ fn test_rules_parser_and_enforcement() {
 
     // 3. Test Allowed Write
     assert!(db
-        .put("users/alice".to_string(), b"alice_data".to_vec())
+        .put("users/alice".to_string(), br#"{"name":"Alice"}"#.to_vec())
         .is_ok());
 
     // 4. Test Allowed Read
     assert!(db.get("users/alice").unwrap().is_some());
 
     // 5. Test Denied Write (path not matching)
-    // "posts/123" not in users
-    assert!(db.put("posts/123".to_string(), b"data".to_vec()).is_err());
+    // "posts/123" not in users — valid JSON so the denial comes from rules
+    assert!(db
+        .put("posts/123".to_string(), br#"{"d":1}"#.to_vec())
+        .is_err());
 
     // 6. Test Denied Read
     assert!(db.get("posts/123").is_err()); // get returns error on permission denied

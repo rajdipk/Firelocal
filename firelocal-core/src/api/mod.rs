@@ -65,24 +65,18 @@ impl DocumentReference {
         let db = match self.db.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
-                eprintln!("Database lock poisoned, attempting recovery");
+                log::warn!("Database lock poisoned, attempting recovery");
                 poisoned.into_inner()
             }
         };
         match db.get(&self.path) {
-            Ok(Some(bytes)) => {
-                if let Ok(s) = std::str::from_utf8(&bytes) {
-                    return Document::from_json(s).ok();
-                }
-            }
-            Ok(None) => {
-                // Document not found
-            }
+            Ok(Some(bytes)) => crate::parse_doc(&self.path, &bytes),
+            Ok(None) => None,
             Err(e) => {
-                eprintln!("Error getting document '{}': {}", self.path, e);
+                log::warn!("Error getting document '{}': {}", self.path, e);
+                None
             }
         }
-        None
     }
 
     pub fn delete(&self) -> anyhow::Result<()> {
@@ -116,10 +110,10 @@ impl Query {
         let mut db = match self.db.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
-                eprintln!("Database lock poisoned, attempting recovery");
+                log::warn!("Database lock poisoned, attempting recovery");
                 poisoned.into_inner()
             }
         };
-        db.listen(self.ast.clone(), Box::new(callback))
+        db.listen(self.ast.clone(), Arc::new(callback))
     }
 }

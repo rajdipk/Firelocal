@@ -1,9 +1,8 @@
 pub mod ast;
 pub mod parser;
 
-use crate::rules::ast::Ruleset;
+use crate::rules::ast::{RequestContext, Ruleset};
 use crate::rules::parser::RulesParser;
-use std::collections::HashMap;
 
 pub struct RulesEngine {
     ruleset: Option<Ruleset>,
@@ -31,13 +30,13 @@ impl RulesEngine {
         Ok(())
     }
 
-    pub fn evaluate(&self, path: &str, operation: &str, context: &HashMap<String, String>) -> bool {
+    /// Evaluate `operation` (get, list, create, update, delete — or the
+    /// umbrella ops read/write) against `path`. Deny by default: when rules
+    /// are loaded, anything not explicitly allowed is rejected.
+    pub fn evaluate(&self, path: &str, operation: &str, ctx: &RequestContext) -> bool {
         if let Some(ruleset) = &self.ruleset {
-            // TODO: Traverse match blocks and evaluate allow conditions
-            // For M4 MVP, we will implement a basic traversal
-            return ruleset.is_allowed(path, operation, context);
+            return ruleset.is_allowed(path, operation, ctx);
         }
-        // distinct from Firestore default? TDD says "Deny by default" usually.
         false
     }
 }
