@@ -1,7 +1,6 @@
 # Rust build artifacts
 /target/
 **/*.rs.bk
-Cargo.lock
 
 # Environment and secrets
 .env
@@ -37,93 +36,49 @@ yarn-error.log*
 __pycache__/
 *.py[cod]
 *$py.class
-*.so
-.Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
 *.egg-info/
-.installed.cfg
-*.egg
-MANIFEST
+.eggs/
+bindings/python/build/
+bindings/python/dist/
 
 # Dart/Flutter
 .dart_tool/
 .packages
 .pub-cache/
-build/
 .flutter-plugins
-.android/
-.ios/
 
-# .NET
-bin/
-obj/
+# .NET build output (scoped so source dirs named bin/obj are never ignored)
+bindings/dotnet/**/bin/
+bindings/dotnet/**/obj/
 *.user
 *.suo
-*.cache
-*.log
-*.vspscc
 
-# WASM
-pkg/
-*.wasm
-*.js
+# WASM build output (wasm-pack)
+firelocal-wasm/pkg/
 
-# Database files
-*.db
-*.sqlite
-*.sqlite3
-data/
-databases/
+# FireLocal runtime files (databases created by tests / CLI usage)
+wal.log
+*.sst
+*.sst.tmp
+db.lock
+tmp_*/
+test_db_*/
+tmp_test_db*/
+regr_*/
+bench_*/
+.firelocal/
+.firelocal_history
 
 # Test artifacts
-test_data/
 test-results/
 coverage/
 .nyc_output
 .coverage
-
-# CI/CD
-.github/workflows/logs/
-*.log
-
-# Temporary files
-tmp/
-temp/
-*.tmp
-*.temp
-
-# Package manager artifacts
-*.nupkg
-*.tgz
-*.tar.gz
-*.zip
-
-# Profiling and benchmarking
-perf.data*
-flamegraph.svg
 criterion/
 
-# Security scan results
-security-reports/
-*.sarif
-advisory-db/
-
-# Documentation build
-docs/build/
-site/
-
-# Backup files
+# Temporary files
+*.tmp
+*.temp
 *.bak
 *.backup
 *.old
