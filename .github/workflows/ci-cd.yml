@@ -6,8 +6,6 @@ on:
     tags: ["v*"]
   pull_request:
     branches: ["main"]
-  release:
-    types: [published]
 
 env:
   CARGO_TERM_COLOR: always
@@ -258,116 +256,160 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: dotnet-package-${{ matrix.os }}-${{ matrix.dotnet-version }}
-          path: bindings/dotnet/bin/Release/
+          # dotnet pack writes the nupkg into the project's own bin dir.
+          path: bindings/dotnet/FireLocal/bin/Release/*.nupkg
+          if-no-files-found: error
 
-  # Publish to npm
+  # Publish to npm. Skips (successfully) when the NPM_TOKEN secret is not
+  # configured, so tagging a release works before registry credentials exist.
   publish-npm:
     name: Publish to npm
     runs-on: ubuntu-latest
     needs: [build-nodejs]
     if: startsWith(github.ref, 'refs/tags/v')
+    env:
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
     steps:
+      - name: Skip when no token
+        if: env.NPM_TOKEN == ''
+        run: echo "NPM_TOKEN secret not configured — skipping npm publish."
+
       - uses: actions/checkout@v4
+        if: env.NPM_TOKEN != ''
 
       - name: Set up Node.js
+        if: env.NPM_TOKEN != ''
         uses: actions/setup-node@v4
         with:
           node-version: '18'
           registry-url: 'https://registry.npmjs.org'
 
       - name: Download Node.js Artifacts
+        if: env.NPM_TOKEN != ''
         uses: actions/download-artifact@v4
         with:
           name: nodejs-package-ubuntu-latest
           path: bindings/js/
 
       - name: Publish to npm
+        if: env.NPM_TOKEN != ''
         run: |
           cd bindings/js
           npm publish --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
-  # Publish to PyPI
+  # Publish to PyPI. Skips (successfully) when the PYPI_API_TOKEN secret is
+  # not configured.
   publish-pypi:
     name: Publish to PyPI
     runs-on: ubuntu-latest
     needs: [build-python]
     if: startsWith(github.ref, 'refs/tags/v')
+    env:
+      PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Skip when no token
+        if: env.PYPI_API_TOKEN == ''
+        run: echo "PYPI_API_TOKEN secret not configured — skipping PyPI publish."
 
-      - name: Set up Python
-        uses: actions/setup-python@v4
-        with:
-          python-version: '3.11'
+      - uses: actions/checkout@v4
+        if: env.PYPI_API_TOKEN != ''
 
       - name: Download Python Artifacts
+        if: env.PYPI_API_TOKEN != ''
         uses: actions/download-artifact@v4
         with:
           name: python-package-ubuntu-latest-3.12
           path: bindings/python/dist/
 
       - name: Publish to PyPI
+        if: env.PYPI_API_TOKEN != ''
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           password: ${{ secrets.PYPI_API_TOKEN }}
           packages-dir: bindings/python/dist/
 
-  # Publish to pub.dev
+  # Publish to pub.dev. Skips (successfully) when the PUB_DEV_CREDENTIALS
+  # secret (contents of pub-credentials.json from `dart pub token`/login) is
+  # not configured. Note pub.dev requires the first version of a package to
+  # be published manually by an authenticated uploader.
   publish-pubdev:
     name: Publish to pub.dev
     runs-on: ubuntu-latest
     needs: [build-dart]
     if: startsWith(github.ref, 'refs/tags/v')
+    env:
+      PUB_DEV_CREDENTIALS: ${{ secrets.PUB_DEV_CREDENTIALS }}
     steps:
+      - name: Skip when no credentials
+        if: env.PUB_DEV_CREDENTIALS == ''
+        run: echo "PUB_DEV_CREDENTIALS secret not configured — skipping pub.dev publish."
+
       - uses: actions/checkout@v4
+        if: env.PUB_DEV_CREDENTIALS != ''
 
       - name: Set up Dart
+        if: env.PUB_DEV_CREDENTIALS != ''
         uses: dart-lang/setup-dart@v1
 
       - name: Download Dart Artifacts
+        if: env.PUB_DEV_CREDENTIALS != ''
         uses: actions/download-artifact@v4
         with:
           name: dart-package
           path: bindings/dart/
 
+      - name: Configure pub.dev credentials
+        if: env.PUB_DEV_CREDENTIALS != ''
+        run: |
+          mkdir -p "$HOME/.config/dart"
+          printf '%s' "$PUB_DEV_CREDENTIALS" > "$HOME/.config/dart/pub-credentials.json"
+
       - name: Validate Dart Package
+        if: env.PUB_DEV_CREDENTIALS != ''
         run: |
           cd bindings/dart
           dart pub publish --dry-run
 
       - name: Publish to pub.dev
+        if: env.PUB_DEV_CREDENTIALS != ''
         run: |
           cd bindings/dart
           dart pub publish -f
         env:
           PUB_TOKEN: ${{ secrets.PUB_DEV_TOKEN }}
 
-  # Publish to NuGet
+  # Publish to NuGet. Skips (successfully) when the NUGET_API_TOKEN secret
+  # is not configured.
   publish-nuget:
     name: Publish to NuGet
     runs-on: ubuntu-latest
     needs: [build-dotnet]
     if: startsWith(github.ref, 'refs/tags/v')
+    env:
+      NUGET_API_TOKEN: ${{ secrets.NUGET_API_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Skip when no token
+        if: env.NUGET_API_TOKEN == ''
+        run: echo "NUGET_API_TOKEN secret not configured — skipping NuGet publish."
 
       - name: Set up .NET
+        if: env.NUGET_API_TOKEN != ''
         uses: actions/setup-dotnet@v3
         with:
           dotnet-version: '8.0.x'
 
       - name: Download .NET Artifacts
+        if: env.NUGET_API_TOKEN != ''
         uses: actions/download-artifact@v4
         with:
           name: dotnet-package-ubuntu-latest-8.0.x
-          path: bindings/dotnet/bin/Release/
+          path: nuget-packages/
 
       - name: Publish to NuGet
-        run: |
-          cd bindings/dotnet
-          dotnet nuget push bin/Release/*.nupkg --api-key ${{ secrets.NUGET_API_TOKEN }} --source https://api.nuget.org/v3/index.json --skip-duplicate
+        if: env.NUGET_API_TOKEN != ''
+        run: dotnet nuget push "nuget-packages/*.nupkg" --api-key "$NUGET_API_TOKEN" --source https://api.nuget.org/v3/index.json --skip-duplicate
 
   # Create GitHub Release
   create-release:
@@ -378,39 +420,47 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build CLI
+        run: cargo build --release -p firelocal-cli
+
       - name: Download All Artifacts
         uses: actions/download-artifact@v4
+        with:
+          path: artifacts/
 
       - name: Build Release Assets
         run: |
           mkdir -p release-assets
-          
-          # Copy CLI binaries
-          cp target/release/firelocal-cli release-assets/ || true
-          
-          # Copy WASM package
-          cp -r wasm-package release-assets/wasm-package || true
-          
-          # Copy Node.js packages
-          cp -r nodejs-package-ubuntu-latest release-assets/nodejs-package || true
-          
-          # Copy Python wheels
-          cp -r python-package-ubuntu-latest-3.12/dist release-assets/python-package || true
-          
-          # Create tarballs
+
+          cp target/release/firelocal-cli release-assets/firelocal-cli-linux-x64
+
+          # Artifact directories are named after the uploaded artifact; the
+          # python one contains the wheels directly (upload path was dist/).
+          cp -r artifacts/wasm-package release-assets/wasm-package
+          cp -r artifacts/nodejs-package-ubuntu-latest release-assets/nodejs-package
+          cp -r artifacts/python-package-ubuntu-latest-3.12 release-assets/python-package
+          cp -r artifacts/dart-package release-assets/dart-package
+
           cd release-assets
           tar -czf firelocal-wasm.tar.gz wasm-package/
           tar -czf firelocal-nodejs.tar.gz nodejs-package/
           tar -czf firelocal-python.tar.gz python-package/
+          tar -czf firelocal-dart.tar.gz dart-package/
 
       - name: Create Release
         uses: softprops/action-gh-release@v1
         with:
           files: |
-            release-assets/firelocal-cli
+            release-assets/firelocal-cli-linux-x64
             release-assets/firelocal-wasm.tar.gz
             release-assets/firelocal-nodejs.tar.gz
             release-assets/firelocal-python.tar.gz
+            release-assets/firelocal-dart.tar.gz
           generate_release_notes: true
+          # 0.x is beta software; mark the release as such.
+          prerelease: ${{ startsWith(github.ref_name, 'v0.') }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
