@@ -1,10 +1,10 @@
 name: firelocal_dart
-description: Offline-first database with Firestore API compatibility for Dart/Flutter
+description: Offline-first embedded database with a Firestore-style API for Dart, backed by the FireLocal Rust core over dart:ffi.
 version: 0.1.0
 homepage: https://github.com/rajdipk/Firelocal
-repository: https://github.com/rajdipk/Firelocal.git
+repository: https://github.com/rajdipk/Firelocal
 issue_tracker: https://github.com/rajdipk/Firelocal/issues
-documentation: https://github.com/rajdipk/Firelocal/blob/main/PLATFORM_DOCUMENTATION.md
+documentation: https://github.com/rajdipk/Firelocal/blob/main/DOCUMENTATION.md
 
 environment:
   sdk: ">=3.0.0 <4.0.0"
@@ -26,16 +26,5 @@ platforms:
 
 topics:
   - database
-  - nosql
-  - firestore
-  - offline
+  - offline-first
   - storage
-
-keywords:
-  - firestore
-  - database
-  - nosql
-  - offline
-  - storage
-  - local
-  - ffi

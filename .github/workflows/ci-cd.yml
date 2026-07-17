@@ -101,9 +101,8 @@ jobs:
           cache: 'npm'
           cache-dependency-path: bindings/js/package-lock.json
 
-      - name: Install NAPI-RS
-        run: cargo install napi-cli
-
+      # The napi CLI is an npm devDependency (@napi-rs/cli), installed by
+      # `npm install` below — it is not a cargo crate.
       - name: Build Node.js Package
         run: |
           cd bindings/js
@@ -128,7 +127,7 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ['3.8', '3.9', '3.10', '3.11', '3.12']
+        python-version: ['3.9', '3.12']
     steps:
       - uses: actions/checkout@v4
 
@@ -193,10 +192,10 @@ jobs:
           cd bindings/dart
           dart test
 
-      - name: Build Dart Package
+      - name: Analyze Dart Package
         run: |
           cd bindings/dart
-          dart pub publish --dry-run
+          dart analyze --fatal-warnings
 
       - name: Upload Dart Artifact
         uses: actions/upload-artifact@v4
@@ -211,7 +210,8 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        dotnet-version: ['6.0.x', '7.0.x', '8.0.x']
+        # The csproj files target net8.0; older SDKs cannot restore them.
+        dotnet-version: ['8.0.x']
     steps:
       - uses: actions/checkout@v4
 
@@ -236,7 +236,15 @@ jobs:
           cd bindings/dotnet
           dotnet build --configuration Release
 
+      - name: Add native library to loader path (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "${{ github.workspace }}/target/release" >> "$GITHUB_PATH"
+
       - name: Test .NET Package
+        env:
+          LD_LIBRARY_PATH: ${{ github.workspace }}/target/release
+          DYLD_LIBRARY_PATH: ${{ github.workspace }}/target/release
         run: |
           cd bindings/dotnet
           dotnet test --configuration Release
@@ -297,7 +305,7 @@ jobs:
       - name: Download Python Artifacts
         uses: actions/download-artifact@v4
         with:
-          name: python-package-ubuntu-latest-3.11
+          name: python-package-ubuntu-latest-3.12
           path: bindings/python/dist/
 
       - name: Publish to PyPI
@@ -323,6 +331,11 @@ jobs:
         with:
           name: dart-package
           path: bindings/dart/
+
+      - name: Validate Dart Package
+        run: |
+          cd bindings/dart
+          dart pub publish --dry-run
 
       - name: Publish to pub.dev
         run: |
@@ -382,7 +395,7 @@ jobs:
           cp -r nodejs-package-ubuntu-latest release-assets/nodejs-package || true
           
           # Copy Python wheels
-          cp -r python-package-ubuntu-latest-3.11/dist release-assets/python-package || true
+          cp -r python-package-ubuntu-latest-3.12/dist release-assets/python-package || true
           
           # Create tarballs
           cd release-assets

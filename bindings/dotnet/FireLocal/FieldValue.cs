@@ -1,77 +1,71 @@
-using System;
 using System.Collections.Generic;
 
 namespace FireLocal
 {
     /// <summary>
-    /// FieldValue helpers for special Firestore-compatible operations
+    /// FieldValue helpers for special write operations. These produce the
+    /// exact JSON shape the FireLocal core engine understands; use them as
+    /// values inside the dictionary passed to
+    /// <see cref="FireLocalDb.PutWithFieldValues"/>.
     /// </summary>
     public static class FieldValue
     {
         /// <summary>
-        /// Get current server timestamp
+        /// Set the field to the server-side timestamp (ms since epoch).
         /// </summary>
-        /// <returns>FieldValue for server timestamp</returns>
         public static Dictionary<string, object> ServerTimestamp()
         {
             return new Dictionary<string, object>
             {
-                ["_firelocal_field_value"] = "serverTimestamp",
-                ["value"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+                ["type"] = "ServerTimestamp"
             };
         }
 
         /// <summary>
-        /// Increment a numeric field
+        /// Increment a numeric field by <paramref name="n"/> (missing fields
+        /// start at 0).
         /// </summary>
-        /// <param name="n">Amount to increment by</param>
-        /// <returns>FieldValue for increment operation</returns>
         public static Dictionary<string, object> Increment(long n)
         {
             return new Dictionary<string, object>
             {
-                ["_firelocal_field_value"] = "increment",
+                ["type"] = "Increment",
                 ["value"] = n
             };
         }
 
         /// <summary>
-        /// Add elements to an array (unique)
+        /// Add elements to an array field, skipping ones already present.
         /// </summary>
-        /// <param name="elements">Elements to add</param>
-        /// <returns>FieldValue for arrayUnion operation</returns>
         public static Dictionary<string, object> ArrayUnion(params object[] elements)
         {
             return new Dictionary<string, object>
             {
-                ["_firelocal_field_value"] = "arrayUnion",
+                ["type"] = "ArrayUnion",
                 ["value"] = elements
             };
         }
 
         /// <summary>
-        /// Remove elements from an array
+        /// Remove all matching elements from an array field.
         /// </summary>
-        /// <param name="elements">Elements to remove</param>
-        /// <returns>FieldValue for arrayRemove operation</returns>
         public static Dictionary<string, object> ArrayRemove(params object[] elements)
         {
             return new Dictionary<string, object>
             {
-                ["_firelocal_field_value"] = "arrayRemove",
+                ["type"] = "ArrayRemove",
                 ["value"] = elements
             };
         }
 
         /// <summary>
-        /// Delete a field from a document
+        /// Delete the field from the document.
         /// </summary>
-        /// <returns>FieldValue for delete operation</returns>
         public static Dictionary<string, object> Delete()
         {
             return new Dictionary<string, object>
             {
-                ["_firelocal_field_value"] = "delete"
+                ["type"] = "Delete"
             };
         }
     }

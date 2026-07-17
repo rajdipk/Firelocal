@@ -1,80 +1,34 @@
 """
-FieldValue helpers for special operations
+FieldValue helpers for special write operations.
+
+These produce the exact JSON shape the FireLocal core engine understands
+(serde enum tagged with "type"/"value"). Use them as values inside the
+dict passed to ``FireLocal.put_with_field_values``.
 """
 
-import json
-import time
 from typing import Any, List
 
 
 def server_timestamp() -> dict:
-    """
-    Get current server timestamp
-    
-    Returns:
-        FieldValue for server timestamp
-    """
-    return {
-        "_firelocal_field_value": "serverTimestamp",
-        "value": int(time.time() * 1000),  # milliseconds
-    }
+    """Set the field to the server-side timestamp (milliseconds since epoch)."""
+    return {"type": "ServerTimestamp"}
 
 
 def increment(n: int) -> dict:
-    """
-    Increment a numeric field
-    
-    Args:
-        n: Amount to increment by
-        
-    Returns:
-        FieldValue for increment operation
-    """
-    return {
-        "_firelocal_field_value": "increment",
-        "value": n,
-    }
+    """Increment a numeric field by ``n`` (missing fields start at 0)."""
+    return {"type": "Increment", "value": n}
 
 
 def array_union(elements: List[Any]) -> dict:
-    """
-    Add elements to an array (unique)
-    
-    Args:
-        elements: Elements to add
-        
-    Returns:
-        FieldValue for arrayUnion operation
-    """
-    return {
-        "_firelocal_field_value": "arrayUnion",
-        "value": elements,
-    }
+    """Add elements to an array field, skipping ones already present."""
+    return {"type": "ArrayUnion", "value": elements}
 
 
 def array_remove(elements: List[Any]) -> dict:
-    """
-    Remove elements from an array
-    
-    Args:
-        elements: Elements to remove
-        
-    Returns:
-        FieldValue for arrayRemove operation
-    """
-    return {
-        "_firelocal_field_value": "arrayRemove",
-        "value": elements,
-    }
+    """Remove all matching elements from an array field."""
+    return {"type": "ArrayRemove", "value": elements}
 
 
 def delete_field() -> dict:
-    """
-    Delete a field from a document
-    
-    Returns:
-        FieldValue for delete operation
-    """
-    return {
-        "_firelocal_field_value": "delete",
-    }
+    """Delete the field from the document."""
+    return {"type": "Delete"}

@@ -101,6 +101,24 @@ namespace FireLocal
         }
 
         /// <summary>
+        /// Write a document after applying FieldValue transforms
+        /// (ServerTimestamp, Increment, ArrayUnion, ArrayRemove, Delete)
+        /// found in the values.
+        /// </summary>
+        /// <param name="key">Document path (e.g., "users/alice")</param>
+        /// <param name="value">Document data; values may be FieldValue dictionaries</param>
+        public void PutWithFieldValues(string key, Dictionary<string, object> value)
+        {
+            ThrowIfDisposed();
+            var json = JsonSerializer.Serialize(value);
+            int result = NativeMethods.firelocal_put_field_values(_handle, key, json);
+            if (result != 0)
+            {
+                throw new Exception($"Failed to put document: {key}");
+            }
+        }
+
+        /// <summary>
         /// Create a new write batch for atomic operations
         /// </summary>
         /// <returns>WriteBatch instance</returns>
@@ -209,6 +227,12 @@ namespace FireLocal
 
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
         internal static extern int firelocal_put_resource(
+            IntPtr handle,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string key,
+            [MarshalAs(UnmanagedType.LPUTF8Str)] string value);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+        internal static extern int firelocal_put_field_values(
             IntPtr handle,
             [MarshalAs(UnmanagedType.LPUTF8Str)] string key,
             [MarshalAs(UnmanagedType.LPUTF8Str)] string value);

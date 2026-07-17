@@ -52,6 +52,12 @@ try:
     
     _lib.firelocal_put_resource.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
     _lib.firelocal_put_resource.restype = ctypes.c_int
+
+    _lib.firelocal_put_field_values.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    _lib.firelocal_put_field_values.restype = ctypes.c_int
+
+    _lib.firelocal_last_error.argtypes = []
+    _lib.firelocal_last_error.restype = ctypes.c_char_p
     
     _lib.firelocal_get_resource.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     _lib.firelocal_get_resource.restype = ctypes.c_void_p
@@ -82,15 +88,29 @@ try:
     
     _lib.firelocal_compact.argtypes = [ctypes.c_void_p]
     _lib.firelocal_compact.restype = ctypes.c_void_p
-    
+
     _lib.firelocal_flush.argtypes = [ctypes.c_void_p]
     _lib.firelocal_flush.restype = ctypes.c_int
+
+    _lib.firelocal_set_durability.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    _lib.firelocal_set_durability.restype = ctypes.c_int
+
+    _lib.firelocal_sync.argtypes = [ctypes.c_void_p]
+    _lib.firelocal_sync.restype = ctypes.c_int
     
     _LIB_LOADED = True
 except (OSError, FileNotFoundError) as e:
     _LIB_LOADED = False
     _lib = None
     print(f"Warning: Could not load FireLocal library: {e}")
+
+
+def _last_error() -> str:
+    """Fetch the thread-local error message from the core library."""
+    if _lib is None:
+        return "library not loaded"
+    msg = _lib.firelocal_last_error()
+    return msg.decode('utf-8', errors='replace') if msg else "unknown error"
 
 
 class FireLocal:
@@ -142,6 +162,24 @@ class FireLocal:
         if result != 0:
             raise RuntimeError(f"Failed to put document: {key}")
     
+    def put_with_field_values(self, key: str, value: Dict[str, Any]) -> None:
+        """
+        Write a document, applying FieldValue transforms (serverTimestamp,
+        increment, arrayUnion, arrayRemove, delete_field) found in the values.
+
+        Args:
+            key: Document path (e.g., "users/alice")
+            value: Document data; values may be FieldValue helper dicts
+        """
+        json_str = json.dumps(value)
+        result = _lib.firelocal_put_field_values(
+            self._handle,
+            key.encode('utf-8'),
+            json_str.encode('utf-8')
+        )
+        if result != 0:
+            raise RuntimeError(f"Failed to put document: {key}: {_last_error()}")
+
     def get(self, key: str) -> Optional[Dict[str, Any]]:
         """
         Read a document
@@ -212,7 +250,23 @@ class FireLocal:
         """Flush memtable to SST file"""
         result = _lib.firelocal_flush(self._handle)
         if result != 0:
-            raise RuntimeError("Flush failed")
+            raise RuntimeError(f"Flush failed: {_last_error()}")
+
+    def set_durability(self, relaxed: bool) -> None:
+        """
+        Choose write durability. relaxed=True enables group commit
+        (deferred fsync: much faster writes, bounded loss window on crash,
+        never corruption); relaxed=False restores per-commit fsync.
+        """
+        result = _lib.firelocal_set_durability(self._handle, 1 if relaxed else 0)
+        if result != 0:
+            raise RuntimeError(f"Failed to set durability: {_last_error()}")
+
+    def sync(self) -> None:
+        """Force buffered WAL writes to stable storage."""
+        result = _lib.firelocal_sync(self._handle)
+        if result != 0:
+            raise RuntimeError(f"Sync failed: {_last_error()}")
     
     def __enter__(self):
         return self
