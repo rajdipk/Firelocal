@@ -78,6 +78,37 @@ impl FireLocal {
             .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))
     }
 
+    /// Choose write durability: relaxed = group commit (deferred fsync,
+    /// bounded loss window on crash, never corruption), strict = fsync per
+    /// commit (default).
+    #[napi]
+    pub fn set_durability(&self, relaxed: bool) -> Result<()> {
+        let mut db = self
+            .inner
+            .lock()
+            .map_err(|_| Error::new(Status::GenericFailure, "Lock error".to_string()))?;
+
+        db.set_durability(if relaxed {
+            firelocal_core::Durability::Relaxed
+        } else {
+            firelocal_core::Durability::Strict
+        });
+        Ok(())
+    }
+
+    /// Force buffered WAL writes to stable storage (no-op under strict
+    /// durability).
+    #[napi]
+    pub fn sync(&self) -> Result<()> {
+        let mut db = self
+            .inner
+            .lock()
+            .map_err(|_| Error::new(Status::GenericFailure, "Lock error".to_string()))?;
+
+        db.sync()
+            .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))
+    }
+
     /// Create a new write batch
     #[napi]
     pub fn batch(&self) -> Result<WriteBatch> {

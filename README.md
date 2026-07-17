@@ -18,15 +18,15 @@
 ## Features
 
 - **Document API** — `put` / `get` / `delete` JSON documents addressed by paths like `users/alice`
-- **Durability** — write-ahead log with CRC-framed records; torn writes are detected and discarded on recovery
-- **LSM-tree storage** — memtable with automatic size-triggered flush to SST files; real compaction that merges files and drops tombstones
+- **Durability** — write-ahead log with CRC-framed records; torn writes are detected and discarded on recovery. Choose `Strict` (fsync per commit, default) or `Relaxed` (group commit: deferred fsync with a bounded loss window, never corruption)
+- **LSM-tree storage** — memtable with automatic size-triggered flush to SST files; SSTs carry a sparse key index and a bloom filter, so point reads skip files that can't contain the key and scan at most one small block; real compaction merges files and drops tombstones
 - **Atomic write batches** — a batch is one WAL record: after a crash, all of it replays or none of it does
 - **Transactions** — optimistic concurrency control with read-version validation and automatic retry
 - **Queries** — equality queries served by an inverted index; range/`in`/`array-contains` operators via post-filtered collection scans
 - **Live listeners** — `on_snapshot`-style callbacks re-run on every write
 - **Security rules** — a supported subset of Firestore rules: `match` blocks with path variables and wildcards, `allow` with `read`/`write`/`get`/`list`/`create`/`update`/`delete`, and conditions over `request.auth` / `request.auth.uid` / path variables with `==`, `!=`, `&&`, `||`, `!`. Unsupported constructs fail at load time instead of silently denying
 - **Single-writer safety** — the database directory is protected by an OS file lock; a second process cannot corrupt it
-- **Optional Firestore sync** — push/pull documents with full JSON type fidelity (nested maps, arrays, null)
+- **Optional Firestore sync** — push/pull documents with full JSON type fidelity (nested maps, arrays, null); modified documents are tracked and can be pushed manually (`sync_dirty`) or by the built-in background sync worker
 - **Multi-platform** — Rust core; Node.js (napi), WASM, Python (ctypes), Dart (FFI), and C#/.NET bindings in varying stages of maturity
 
 ## Quick Start
@@ -118,11 +118,10 @@ None of the packages are published to registries yet; build from source.
 
 Honest notes on where the engine is today:
 
-- **SST reads are linear scans.** Point reads that miss the memtable scan SST files sequentially (no block index / bloom filters yet). Run `compact()` periodically to keep the file count low.
-- **Every write fsyncs the WAL.** Durable by default, which bounds single-threaded write throughput to your disk's fsync rate; there is no group-commit yet.
+- **Writes fsync per commit by default.** `Durability::Strict` bounds single-threaded write throughput to your disk's fsync rate. `Durability::Relaxed` defers fsync (bounded ~1MB loss window on crash, never corruption) for orders-of-magnitude more throughput; batches amortize the fsync either way.
 - **One process at a time.** The directory lock makes concurrent multi-process access fail fast rather than corrupt data — concurrent access is not supported.
 - **Rules support a subset** of the Firestore language (documented above). `resource.data`, functions, and CEL expressions are rejected at `load_rules` time.
-- **Sync is manual** (`sync_push` / `sync_pull` per document); there is no background or real-time sync loop.
+- **Sync is push-based and periodic**, via `sync_dirty()` or the `BackgroundSync` worker; there is no server-push real-time channel, remote deletions are not propagated, and the dirty set is in-memory (not persisted across restarts).
 - **WASM storage is in-memory** — persistence is the host app's job via snapshot export/import (e.g. to IndexedDB).
 
 ## Development

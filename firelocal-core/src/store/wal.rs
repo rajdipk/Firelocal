@@ -184,10 +184,15 @@ fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
+/// In relaxed durability, force an fsync after this many unsynced bytes so
+/// the potential loss window stays bounded.
+const RELAXED_SYNC_BYTES: u64 = 1024 * 1024;
+
 pub struct WriteAheadLog<S: Storage> {
     file: S::File,
     path: PathBuf,
     storage: Arc<S>,
+    unsynced_bytes: u64,
 }
 
 impl<S: Storage> WriteAheadLog<S> {
@@ -206,14 +211,18 @@ impl<S: Storage> WriteAheadLog<S> {
             file,
             path: p,
             storage,
+            unsynced_bytes: 0,
         })
     }
 
-    pub fn append_record(&mut self, record: &WalRecord) -> io::Result<()> {
-        self.append(&record.encode())
+    pub fn append_record(&mut self, record: &WalRecord, sync: bool) -> io::Result<()> {
+        self.append(&record.encode(), sync)
     }
 
-    pub fn append(&mut self, data: &[u8]) -> io::Result<()> {
+    /// Append one CRC-framed record. When `sync` is false the data still
+    /// reaches the OS page cache immediately, but fsync is deferred until
+    /// `sync_all`, truncation, or RELAXED_SYNC_BYTES of unsynced data.
+    pub fn append(&mut self, data: &[u8], sync: bool) -> io::Result<()> {
         let len = data.len() as u32;
         let mut hasher = Hasher::new();
         hasher.update(data);
@@ -222,7 +231,20 @@ impl<S: Storage> WriteAheadLog<S> {
         self.file.write_all(&len.to_le_bytes())?;
         self.file.write_all(&crc.to_le_bytes())?;
         self.file.write_all(data)?;
-        self.file.sync_all()?;
+
+        self.unsynced_bytes += 8 + data.len() as u64;
+        if sync || self.unsynced_bytes >= RELAXED_SYNC_BYTES {
+            self.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// Force any buffered appends to stable storage.
+    pub fn sync_all(&mut self) -> io::Result<()> {
+        if self.unsynced_bytes > 0 {
+            self.file.sync_all()?;
+            self.unsynced_bytes = 0;
+        }
         Ok(())
     }
 
@@ -232,6 +254,7 @@ impl<S: Storage> WriteAheadLog<S> {
         self.file.set_len(0)?;
         self.file.seek(std::io::SeekFrom::Start(0))?;
         self.file.sync_all()?;
+        self.unsynced_bytes = 0;
         Ok(())
     }
 

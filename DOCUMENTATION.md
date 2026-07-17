@@ -159,12 +159,19 @@ let result = db.run_transaction(3 /* max attempts */, |txn| {
 
 Reads record the document version they observed; at commit, if any read document changed, the closure re-runs (up to `max_attempts`). Writes commit atomically as a batch. A conflict after all retries returns `ErrorKind::WouldBlock`.
 
-### Maintenance
+### Maintenance and tuning
 
 ```rust
 db.flush()?;                       // memtable -> SST, truncate WAL
 let stats = db.compact()?;         // merge all SSTs, drop tombstones; real stats
 db.set_memtable_flush_bytes(8 * 1024 * 1024); // auto-flush threshold
+
+// Durability: Strict (default) fsyncs the WAL on every commit. Relaxed
+// defers fsync to sync()/flush()/drop or every ~1MB — much faster writes,
+// bounded loss window on crash, never corruption.
+use firelocal_core::Durability;
+db.set_durability(Durability::Relaxed);
+db.sync()?;                        // force buffered WAL writes to disk
 ```
 
 ---
@@ -248,7 +255,7 @@ Listeners run synchronously after every committed write.
 
 ## Sync with Firestore
 
-Sync is manual and per-document. No remote is configured by default — sync calls return `Unsupported` until you set one:
+No remote is configured by default — sync calls return `Unsupported` until you set one:
 
 ```rust
 use firelocal_core::sync::firebase::FirebaseClient;
@@ -258,7 +265,26 @@ db.set_remote_store(Box::new(FirebaseClient::new()));
 
 db.sync_push("users/alice")?;  // local -> Firestore
 db.sync_pull("users/alice")?;  // Firestore -> local (goes through put + rules)
+
+// Every put/batch write marks the document dirty; push them all at once:
+let pushed = db.sync_dirty()?;   // failures stay marked for the next attempt
+println!("pushed {pushed}, {} still pending", db.dirty_count());
 ```
+
+### Background sync
+
+```rust
+use firelocal_core::sync::background::BackgroundSync;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+let db = Arc::new(Mutex::new(db));
+let worker = BackgroundSync::start(db.clone(), Duration::from_secs(30));
+// ... application writes through `db` as usual ...
+worker.stop(); // or just drop it
+```
+
+The worker pushes all dirty documents every interval. Limitations: the dirty set is in-memory (writes made before a crash are re-pushed only when next written), deletions are not propagated, and there is no server-push real-time channel.
 
 All JSON types round-trip (nested maps, arrays, null, ints, doubles, bools, strings). Custom backends implement the `RemoteStore` trait.
 
@@ -280,12 +306,16 @@ my_database/
 
 Framing: `[len: u32][crc32: u32][payload]`. Payload: tag byte `0` = put (`key`,`value`), `1` = delete (`key`), `2` = batch (`count`, then ops). Legacy JSON records written by pre-beta versions are still decoded during replay.
 
+### SST format
+
+Records (`[flag][k_len][key][v_len][value]`, key-sorted) are followed by a sparse key index (one entry per 16 records), a bloom filter (~10 bits/key), and a fixed 32-byte footer with a magic number. Point reads check the bloom filter (a miss is a definitive "not here"), binary-search the sparse index, and scan at most one 16-record block. Footer-less v1 files from earlier builds are still readable via linear scan.
+
 ### Operational guidance
 
 - **Backups**: flush, then copy the directory (or copy the whole directory as-is — the WAL replays on open).
-- **Compaction**: run `compact()` (or CLI `compact`) periodically; reads scan SST files linearly, so fewer files = faster misses.
+- **Compaction**: run `compact()` (or CLI `compact`) periodically to merge SST files and drop tombstones.
 - **Monitoring**: `db.stats()` returns memtable entries/bytes, SST file count, and WAL size — real numbers suitable for dashboards.
-- **Write throughput**: every write fsyncs. Group logically-related writes into batches to amortize the fsync.
+- **Write throughput**: `Durability::Strict` fsyncs per commit. Use write batches (one fsync per batch) or `Durability::Relaxed` (group commit, bounded loss window) for high-volume ingest.
 
 ---
 

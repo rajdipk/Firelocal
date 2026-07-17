@@ -57,6 +57,22 @@ pub struct DbStats {
     pub wal_bytes: u64,
 }
 
+/// How aggressively writes are made durable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Durability {
+    /// fsync the WAL on every commit. A crash loses nothing that was
+    /// acknowledged. This is the default.
+    #[default]
+    Strict,
+    /// Group commits: WAL appends go to the OS page cache immediately but
+    /// fsync is deferred to `sync()`, `flush()`, drop, or every ~1MB of
+    /// writes. Raises write throughput by orders of magnitude at the cost
+    /// of possibly losing the most recent writes in a crash — the database
+    /// itself can never be corrupted (CRC-framed records; replay stops at
+    /// the torn tail).
+    Relaxed,
+}
+
 pub struct FireLocal<S: Storage = StdStorage> {
     path: PathBuf,
     storage: Arc<S>,
@@ -71,8 +87,11 @@ pub struct FireLocal<S: Storage = StdStorage> {
     versions: HashMap<String, u64>,
     version_counter: u64,
     memtable_flush_bytes: usize,
+    durability: Durability,
     #[cfg(feature = "sync")]
     sync: Option<SyncManager>,
+    #[cfg(feature = "sync")]
+    dirty_keys: std::collections::HashSet<String>,
     config: Option<FireLocalConfig>,
     // Held for the lifetime of this instance so a second process cannot
     // open the same database directory and corrupt the WAL.
@@ -159,7 +178,7 @@ impl<S: Storage> FireLocal<S> {
             }
         }
         // Oldest first for the index/version rebuild below.
-        sst_files.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        sst_files.sort_by_key(|(seq, mtime, _)| (*seq, *mtime));
         let next_sst_seq = sst_files.iter().map(|(s, _, _)| *s).max().unwrap_or(0) + 1;
 
         let mut ssts_oldest_first = Vec::new();
@@ -218,8 +237,11 @@ impl<S: Storage> FireLocal<S> {
             versions,
             version_counter,
             memtable_flush_bytes: DEFAULT_MEMTABLE_FLUSH_BYTES,
+            durability: Durability::default(),
             #[cfg(feature = "sync")]
             sync: None,
+            #[cfg(feature = "sync")]
+            dirty_keys: std::collections::HashSet::new(),
             config: None,
             _db_lock: db_lock,
         })
@@ -271,6 +293,18 @@ impl<S: Storage> FireLocal<S> {
     /// Change the memtable size threshold that triggers an automatic flush.
     pub fn set_memtable_flush_bytes(&mut self, bytes: usize) {
         self.memtable_flush_bytes = bytes.max(1);
+    }
+
+    /// Choose between per-commit fsync (`Strict`, default) and group commit
+    /// (`Relaxed`). See [`Durability`] for the trade-off.
+    pub fn set_durability(&mut self, durability: Durability) {
+        self.durability = durability;
+    }
+
+    /// Force all buffered WAL writes to stable storage. A no-op under
+    /// strict durability.
+    pub fn sync(&mut self) -> io::Result<()> {
+        self.wal.sync_all()
     }
 
     pub fn load_rules(&mut self, rules_str: &str) -> io::Result<()> {
@@ -374,14 +408,20 @@ impl<S: Storage> FireLocal<S> {
 
         // Durability first: index/memtable are only updated after the WAL
         // append succeeds.
-        self.wal.append_record(&WalRecord::Put {
-            key: key.clone(),
-            value: value.clone(),
-        })?;
+        let strict = self.durability == Durability::Strict;
+        self.wal.append_record(
+            &WalRecord::Put {
+                key: key.clone(),
+                value: value.clone(),
+            },
+            strict,
+        )?;
 
         Self::apply_entry_to_index(&*self.index, &key, &Entry::Put(value.clone()));
         self.memtable.put(key.clone(), value);
         self.bump_version(&key);
+        #[cfg(feature = "sync")]
+        self.dirty_keys.insert(key);
 
         self.notify_listeners();
         self.maybe_auto_flush()
@@ -392,8 +432,9 @@ impl<S: Storage> FireLocal<S> {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
         self.check_rules(&key, "delete")?;
 
+        let strict = self.durability == Durability::Strict;
         self.wal
-            .append_record(&WalRecord::Delete { key: key.clone() })?;
+            .append_record(&WalRecord::Delete { key: key.clone() }, strict)?;
 
         let _ = self.index.on_delete(&key);
         self.memtable.delete(key.clone());
@@ -491,6 +532,54 @@ impl<S: Storage> FireLocal<S> {
         }
     }
 
+    /// Push every document written since the last successful sync to the
+    /// remote store. Returns how many documents were pushed; documents that
+    /// fail to push stay marked dirty for the next attempt. Deletions are
+    /// not propagated (the remote-store trait has no delete operation yet).
+    #[cfg(feature = "sync")]
+    pub fn sync_dirty(&mut self) -> io::Result<usize> {
+        if self.dirty_keys.is_empty() {
+            return Ok(0);
+        }
+        // Verify a remote is configured before draining the dirty set.
+        self.sync_manager()?;
+
+        let keys: Vec<String> = self.dirty_keys.drain().collect();
+        let mut pushed = 0usize;
+        let mut failed = Vec::new();
+
+        for key in keys {
+            // System-level replication: read without a rules check.
+            let doc = match self.raw_get(&key) {
+                Ok(Some(bytes)) => parse_doc(&key, &bytes),
+                Ok(None) => continue, // deleted since it was marked dirty
+                Err(e) => {
+                    log::warn!("sync_dirty: failed to read '{key}': {e}");
+                    failed.push(key);
+                    continue;
+                }
+            };
+            let Some(doc) = doc else { continue };
+
+            match self.sync_manager()?.push(&doc) {
+                Ok(()) => pushed += 1,
+                Err(e) => {
+                    log::warn!("sync_dirty: failed to push '{key}': {e}");
+                    failed.push(key);
+                }
+            }
+        }
+
+        self.dirty_keys.extend(failed);
+        Ok(pushed)
+    }
+
+    /// Number of documents waiting to be pushed by `sync_dirty`.
+    #[cfg(feature = "sync")]
+    pub fn dirty_count(&self) -> usize {
+        self.dirty_keys.len()
+    }
+
     #[cfg(feature = "sync")]
     pub fn sync_pull(&mut self, key: &str) -> io::Result<()> {
         let doc = self
@@ -517,6 +606,9 @@ impl<S: Storage> FireLocal<S> {
         if self.memtable.is_empty() {
             return Ok(());
         }
+        // Under relaxed durability, make the WAL durable before building
+        // the SST so a crash mid-flush cannot lose acknowledged writes.
+        self.wal.sync_all()?;
 
         let seq = self.next_sst_seq;
         let tmp_path = self.path.join(format!("{seq:020}.sst.tmp"));
@@ -624,7 +716,9 @@ impl<S: Storage> FireLocal<S> {
 
         // One WAL record for the whole batch: atomic on replay.
         let wal_ops: Vec<WalOp> = ops.iter().map(|op| op.to_wal_op()).collect();
-        self.wal.append_record(&WalRecord::Batch { ops: wal_ops })?;
+        let strict = self.durability == Durability::Strict;
+        self.wal
+            .append_record(&WalRecord::Batch { ops: wal_ops }, strict)?;
 
         for op in ops {
             match op {
@@ -632,6 +726,8 @@ impl<S: Storage> FireLocal<S> {
                     Self::apply_entry_to_index(&*self.index, path, &Entry::Put(data.clone()));
                     self.memtable.put(path.clone(), data.clone());
                     self.bump_version(path);
+                    #[cfg(feature = "sync")]
+                    self.dirty_keys.insert(path.clone());
                 }
                 BatchOperation::Delete { path } => {
                     let _ = self.index.on_delete(path);
@@ -799,6 +895,16 @@ impl<S: Storage> FireLocal<S> {
     /// Get the current configuration
     pub fn config(&self) -> Option<&FireLocalConfig> {
         self.config.as_ref()
+    }
+}
+
+impl<S: Storage> Drop for FireLocal<S> {
+    fn drop(&mut self) {
+        // Best-effort: under relaxed durability, persist any WAL appends
+        // that have not been fsynced yet.
+        if let Err(e) = self.wal.sync_all() {
+            log::warn!("failed to sync WAL on close: {e}");
+        }
     }
 }
 

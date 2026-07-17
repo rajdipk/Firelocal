@@ -178,6 +178,43 @@ pub unsafe extern "C" fn firelocal_put_resource(
     })
 }
 
+/// Put a document after applying FieldValue transforms (ServerTimestamp,
+/// Increment, ArrayUnion, ArrayRemove, Delete) found in the JSON object.
+///
+/// # Safety
+/// `db` must be a live handle; `key` and `val` valid null-terminated strings;
+/// `val` must be a JSON object.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn firelocal_put_field_values(
+    db: *mut FireLocalHandle,
+    key: *const c_char,
+    val: *const c_char,
+) -> i32 {
+    guarded(-1, || {
+        let (Ok(key), Ok(val)) = (unsafe { cstr_arg(key, "key") }, unsafe {
+            cstr_arg(val, "value")
+        }) else {
+            return -1;
+        };
+        let map = match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&val) {
+            Ok(map) => map,
+            Err(e) => {
+                set_last_error(format!("value must be a JSON object: {e}"));
+                return -1;
+            }
+        };
+        unsafe {
+            with_db(db, -1, |db| match db.put_with_field_values(key, map) {
+                Ok(()) => 0,
+                Err(e) => {
+                    set_last_error(e);
+                    -1
+                }
+            })
+        }
+    })
+}
+
 /// # Safety
 /// `db` must be a live handle; `key` a valid null-terminated string.
 /// A non-null return value must be freed with `firelocal_free_string`.
@@ -409,6 +446,44 @@ pub unsafe extern "C" fn firelocal_compact(db: *mut FireLocalHandle) -> *mut c_c
 pub unsafe extern "C" fn firelocal_flush(db: *mut FireLocalHandle) -> i32 {
     guarded(-1, || unsafe {
         with_db(db, -1, |db| match db.flush() {
+            Ok(()) => 0,
+            Err(e) => {
+                set_last_error(e);
+                -1
+            }
+        })
+    })
+}
+
+/// Choose write durability: `relaxed != 0` enables group commit (deferred
+/// fsync, bounded loss window on crash, never corruption); `0` restores
+/// per-commit fsync (the default).
+///
+/// # Safety
+/// `db` must be a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn firelocal_set_durability(db: *mut FireLocalHandle, relaxed: i32) -> i32 {
+    guarded(-1, || unsafe {
+        with_db(db, -1, |db| {
+            db.set_durability(if relaxed != 0 {
+                crate::Durability::Relaxed
+            } else {
+                crate::Durability::Strict
+            });
+            0
+        })
+    })
+}
+
+/// Force buffered WAL writes to stable storage (no-op under strict
+/// durability).
+///
+/// # Safety
+/// `db` must be a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn firelocal_sync(db: *mut FireLocalHandle) -> i32 {
+    guarded(-1, || unsafe {
+        with_db(db, -1, |db| match db.sync() {
             Ok(()) => 0,
             Err(e) => {
                 set_last_error(e);
