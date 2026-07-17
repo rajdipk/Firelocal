@@ -20,6 +20,13 @@ export declare function arrayRemove(elements: Array<string>): string
 export declare function deleteField(): string
 export declare class FireLocal {
   constructor(path: string)
+  /**
+   * Close the database, flushing buffered writes and releasing the WAL
+   * file handle and the exclusive process lock. Required on Windows
+   * before the database directory can be removed. Subsequent calls on
+   * this instance fail; calling close() again is a no-op.
+   */
+  close(): void
   loadRules(rules: string): void
   put(key: string, valueJson: string): void
   get(key: string): string | null

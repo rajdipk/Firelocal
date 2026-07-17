@@ -149,7 +149,7 @@ namespace FireLocal
                     throw new Exception("Invalid compaction result");
                 }
 
-                var data = JsonSerializer.Deserialize<Dictionary<string, object>>(json);
+                var data = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json);
                 if (data == null)
                 {
                     throw new Exception("Failed to parse compaction stats");
@@ -157,13 +157,13 @@ namespace FireLocal
 
                 return new CompactionStats
                 {
-                    FilesBefore = Convert.ToInt32(data["files_before"]),
-                    FilesAfter = Convert.ToInt32(data["files_after"]),
-                    EntriesBefore = Convert.ToInt32(data["entries_before"]),
-                    EntriesAfter = Convert.ToInt32(data["entries_after"]),
-                    TombstonesRemoved = Convert.ToInt32(data["tombstones_removed"]),
-                    SizeBefore = Convert.ToInt64(data["size_before"]),
-                    SizeAfter = Convert.ToInt64(data["size_after"])
+                    FilesBefore = data["files_before"].GetInt32(),
+                    FilesAfter = data["files_after"].GetInt32(),
+                    EntriesBefore = data["entries_before"].GetInt32(),
+                    EntriesAfter = data["entries_after"].GetInt32(),
+                    TombstonesRemoved = data["tombstones_removed"].GetInt32(),
+                    SizeBefore = data["size_before"].GetInt64(),
+                    SizeAfter = data["size_after"].GetInt64()
                 };
             }
             finally

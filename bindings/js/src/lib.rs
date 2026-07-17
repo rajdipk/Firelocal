@@ -1,11 +1,23 @@
 use firelocal_core::FireLocal as CoreFireLocal;
 use napi::{Error, Result, Status};
 use napi_derive::napi;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[napi]
 pub struct FireLocal {
-    inner: Arc<Mutex<CoreFireLocal>>,
+    inner: Arc<Mutex<Option<CoreFireLocal>>>,
+}
+
+fn lock_inner(
+    inner: &Arc<Mutex<Option<CoreFireLocal>>>,
+) -> Result<MutexGuard<'_, Option<CoreFireLocal>>> {
+    inner
+        .lock()
+        .map_err(|_| Error::new(Status::GenericFailure, "Lock error".to_string()))
+}
+
+fn closed_error() -> Error {
+    Error::new(Status::GenericFailure, "Database is closed".to_string())
 }
 
 #[napi]
@@ -15,25 +27,33 @@ impl FireLocal {
         let db = CoreFireLocal::new(path)
             .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))?;
         Ok(FireLocal {
-            inner: Arc::new(Mutex::new(db)),
+            inner: Arc::new(Mutex::new(Some(db))),
         })
+    }
+
+    /// Close the database, flushing buffered writes and releasing the WAL
+    /// file handle and the exclusive process lock. Required on Windows
+    /// before the database directory can be removed. Subsequent calls on
+    /// this instance fail; calling close() again is a no-op.
+    #[napi]
+    pub fn close(&self) -> Result<()> {
+        let mut guard = lock_inner(&self.inner)?;
+        guard.take();
+        Ok(())
     }
 
     #[napi]
     pub fn load_rules(&self, rules: String) -> Result<()> {
-        self.inner
-            .lock()
-            .map_err(|_| Error::new(Status::GenericFailure, "Lock error".to_string()))?
-            .load_rules(&rules)
+        let mut guard = lock_inner(&self.inner)?;
+        let db = guard.as_mut().ok_or_else(closed_error)?;
+        db.load_rules(&rules)
             .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))
     }
 
     #[napi]
     pub fn put(&self, key: String, value_json: String) -> Result<()> {
-        let mut db = self
-            .inner
-            .lock()
-            .map_err(|_| Error::new(Status::GenericFailure, "Lock error".to_string()))?;
+        let mut guard = lock_inner(&self.inner)?;
+        let db = guard.as_mut().ok_or_else(closed_error)?;
 
         let bytes = value_json.into_bytes();
         db.put(key, bytes)
@@ -42,10 +62,8 @@ impl FireLocal {
 
     #[napi]
     pub fn get(&self, key: String) -> Result<Option<String>> {
-        let db = self
-            .inner
-            .lock()
-            .map_err(|_| Error::new(Status::GenericFailure, "Lock error".to_string()))?;
+        let guard = lock_inner(&self.inner)?;
+        let db = guard.as_ref().ok_or_else(closed_error)?;
 
         if let Ok(Some(bytes)) = db.get(&key) {
             let s = String::from_utf8(bytes)
@@ -58,10 +76,8 @@ impl FireLocal {
 
     #[napi]
     pub fn delete(&self, key: String) -> Result<()> {
-        let mut db = self
-            .inner
-            .lock()
-            .map_err(|_| Error::new(Status::GenericFailure, "Lock error".to_string()))?;
+        let mut guard = lock_inner(&self.inner)?;
+        let db = guard.as_mut().ok_or_else(closed_error)?;
 
         db.delete(key)
             .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))
@@ -69,10 +85,8 @@ impl FireLocal {
 
     #[napi]
     pub fn flush(&self) -> Result<()> {
-        let mut db = self
-            .inner
-            .lock()
-            .map_err(|_| Error::new(Status::GenericFailure, "Lock error".to_string()))?;
+        let mut guard = lock_inner(&self.inner)?;
+        let db = guard.as_mut().ok_or_else(closed_error)?;
 
         db.flush()
             .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))
@@ -83,10 +97,8 @@ impl FireLocal {
     /// commit (default).
     #[napi]
     pub fn set_durability(&self, relaxed: bool) -> Result<()> {
-        let mut db = self
-            .inner
-            .lock()
-            .map_err(|_| Error::new(Status::GenericFailure, "Lock error".to_string()))?;
+        let mut guard = lock_inner(&self.inner)?;
+        let db = guard.as_mut().ok_or_else(closed_error)?;
 
         db.set_durability(if relaxed {
             firelocal_core::Durability::Relaxed
@@ -100,10 +112,8 @@ impl FireLocal {
     /// durability).
     #[napi]
     pub fn sync(&self) -> Result<()> {
-        let mut db = self
-            .inner
-            .lock()
-            .map_err(|_| Error::new(Status::GenericFailure, "Lock error".to_string()))?;
+        let mut guard = lock_inner(&self.inner)?;
+        let db = guard.as_mut().ok_or_else(closed_error)?;
 
         db.sync()
             .map_err(|e| Error::new(Status::GenericFailure, e.to_string()))
@@ -112,10 +122,8 @@ impl FireLocal {
     /// Create a new write batch
     #[napi]
     pub fn batch(&self) -> Result<WriteBatch> {
-        let db = self
-            .inner
-            .lock()
-            .map_err(|_| Error::new(Status::GenericFailure, "Lock error".to_string()))?;
+        let guard = lock_inner(&self.inner)?;
+        let db = guard.as_ref().ok_or_else(closed_error)?;
 
         let core_batch = db.batch();
         Ok(WriteBatch {
@@ -126,10 +134,8 @@ impl FireLocal {
     /// Commit a write batch atomically
     #[napi]
     pub fn commit_batch(&self, batch: &WriteBatch) -> Result<()> {
-        let mut db = self
-            .inner
-            .lock()
-            .map_err(|_| Error::new(Status::GenericFailure, "Lock error".to_string()))?;
+        let mut guard = lock_inner(&self.inner)?;
+        let db = guard.as_mut().ok_or_else(closed_error)?;
 
         let batch_inner = batch
             .inner
@@ -143,10 +149,8 @@ impl FireLocal {
     /// Run compaction
     #[napi]
     pub fn compact(&self) -> Result<CompactionStats> {
-        let mut db = self
-            .inner
-            .lock()
-            .map_err(|_| Error::new(Status::GenericFailure, "Lock error".to_string()))?;
+        let mut guard = lock_inner(&self.inner)?;
+        let db = guard.as_mut().ok_or_else(closed_error)?;
 
         let stats = db
             .compact()

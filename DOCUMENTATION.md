@@ -323,7 +323,7 @@ Records (`[flag][k_len][key][v_len][value]`, key-sorted) are followed by a spars
 
 | Binding | Location | Status | Notes |
 |---------|----------|--------|-------|
-| Node.js | `bindings/js` | Beta | napi-rs; `FireLocal`, `WriteBatch`, compaction, FieldValue helpers |
+| Node.js | `bindings/js` | Beta | napi-rs; `FireLocal`, `WriteBatch`, compaction, FieldValue helpers; call `close()` when done — on Windows the database directory cannot be deleted while it is open |
 | WASM | `firelocal-wasm` | Experimental | In-memory; `exportSnapshot()`/`importSnapshot()` for persistence; `loadRules`, `setAuthUid`, `compact`, `stats` |
 | Python | `bindings/python` | Experimental | ctypes over the C FFI; context-manager support |
 | Dart | `bindings/dart` | Experimental | dart:ffi; locate the library via `FIRELOCAL_LIBRARY_PATH` |
