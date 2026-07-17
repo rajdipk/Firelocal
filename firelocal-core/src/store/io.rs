@@ -155,14 +155,17 @@ impl Storage for StdStorage {
             }
         }
 
-        // For Windows, we'd use LockFileEx
+        // Windows: LockFileEx requires a (zeroed) OVERLAPPED struct; a null
+        // pointer makes the call fail with ERROR_INVALID_PARAMETER.
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::Storage::FileSystem::LockFileEx;
             use windows_sys::Win32::Storage::FileSystem::LOCKFILE_EXCLUSIVE_LOCK;
+            use windows_sys::Win32::System::IO::OVERLAPPED;
 
             let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
             let result = unsafe {
                 LockFileEx(
                     handle,
@@ -170,7 +173,7 @@ impl Storage for StdStorage {
                     0,
                     0xFFFFFFFF,
                     0xFFFFFFFF,
-                    std::ptr::null_mut(),
+                    &mut overlapped,
                 )
             };
             if result == 0 {
@@ -204,28 +207,35 @@ impl Storage for StdStorage {
             }
         }
 
-        // For Windows, we'd use LockFileEx with non-blocking flag
+        // Windows: non-blocking exclusive lock. LOCKFILE_FAIL_IMMEDIATELY is
+        // required or LockFileEx blocks until the lock is free, and a zeroed
+        // OVERLAPPED struct is required (null is an invalid parameter).
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::Storage::FileSystem::LockFileEx;
-            use windows_sys::Win32::Storage::FileSystem::LOCKFILE_EXCLUSIVE_LOCK;
+            use windows_sys::Win32::Storage::FileSystem::{
+                LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+            };
+            use windows_sys::Win32::System::IO::OVERLAPPED;
 
             let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
             let result = unsafe {
                 LockFileEx(
                     handle,
-                    LOCKFILE_EXCLUSIVE_LOCK,
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
                     0,
                     0xFFFFFFFF,
                     0xFFFFFFFF,
-                    std::ptr::null_mut(),
+                    &mut overlapped,
                 )
             };
             if result == 0 {
                 let error = io::Error::last_os_error();
+                // ERROR_LOCK_VIOLATION (33) or ERROR_IO_PENDING-adjacent
+                // failures mean the lock is held elsewhere.
                 if error.raw_os_error() == Some(33) {
-                    // ERROR_LOCK_VIOLATION
                     return Ok(None);
                 }
                 return Err(error);

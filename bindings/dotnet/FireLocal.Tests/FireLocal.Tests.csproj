@@ -19,4 +19,19 @@
         <ProjectReference Include="..\FireLocal\FireLocal.csproj" />
     </ItemGroup>
 
+    <!-- Copy the FireLocal native library (cargo release build of
+         firelocal-core) next to the test binary so the runtime loader finds
+         it without LD_LIBRARY_PATH/PATH setup. -->
+    <ItemGroup>
+        <None Include="..\..\..\target\release\libfirelocal_core.so"
+              Condition="Exists('..\..\..\target\release\libfirelocal_core.so')"
+              CopyToOutputDirectory="PreserveNewest" />
+        <None Include="..\..\..\target\release\libfirelocal_core.dylib"
+              Condition="Exists('..\..\..\target\release\libfirelocal_core.dylib')"
+              CopyToOutputDirectory="PreserveNewest" />
+        <None Include="..\..\..\target\release\firelocal_core.dll"
+              Condition="Exists('..\..\..\target\release\firelocal_core.dll')"
+              CopyToOutputDirectory="PreserveNewest" />
+    </ItemGroup>
+
 </Project>
