@@ -299,7 +299,7 @@ my_database/
 ├── wal.log                    # CRC-framed write-ahead log
 ├── 00000000000000000001.sst  # immutable sorted files, newest = highest seq
 ├── 00000000000000000002.sst
-└── db.lock                    # process lock file
+└── db                         # process lock file
 ```
 
 ### WAL record format
@@ -316,6 +316,24 @@ Records (`[flag][k_len][key][v_len][value]`, key-sorted) are followed by a spars
 - **Compaction**: run `compact()` (or CLI `compact`) periodically to merge SST files and drop tombstones.
 - **Monitoring**: `db.stats()` returns memtable entries/bytes, SST file count, and WAL size — real numbers suitable for dashboards.
 - **Write throughput**: `Durability::Strict` fsyncs per commit. Use write batches (one fsync per batch) or `Durability::Relaxed` (group commit, bounded loss window) for high-volume ingest.
+
+### Web console
+
+`firelocal console <path> [--port 4400]` serves a local web UI (bound to
+127.0.0.1 only, no authentication — a development tool, like the Firebase
+emulator UI):
+
+- **Read-write mode** — when the database is idle, the console takes the
+  process lock: browse, create, edit, and delete documents; flush; compact.
+- **Live read-only mode** — when an app holds the lock, the console
+  attaches with `reader::DbReader`: it builds its view from the SST files
+  and tails the WAL, so every committed write (including batches) appears
+  live without touching the running process. Flush/compaction by the app
+  are detected and the view rebuilds automatically.
+
+`DbReader` is public API: `open(path)`, `refresh() -> bool`, `get(key)`,
+`scan_prefix(prefix, limit)`, `stats()`. It never writes and never takes
+the lock, so it is safe to point at a production directory.
 
 ---
 

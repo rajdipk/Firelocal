@@ -98,14 +98,24 @@ cargo install --path firelocal-cli
 firelocal put users/alice '{"name":"Alice"}' -d ./mydata
 firelocal get users/alice -d ./mydata
 firelocal shell ./mydata     # interactive: put/get/del/flush/compact/stats
+firelocal console ./mydata   # local web console at http://127.0.0.1:4400
 ```
+
+### Console
+
+`firelocal console <path>` serves a Firebase-style data browser on
+localhost. When the database is idle the console holds the lock and is
+fully read-write (edit/create/delete documents, flush, compact). When
+your app is running and holds the lock, the console attaches as a live
+read-only follower — it tails the WAL, so committed writes appear in the
+browser within ~1.5s without touching the running process.
 
 ## Platform Bindings
 
 | Platform | Status | Notes |
 |----------|--------|-------|
 | **Rust** (`firelocal-core`) | Beta | Full API; the reference implementation |
-| **CLI** (`firelocal-cli`) | Beta | put/get/shell/flush/compact/stats |
+| **CLI** (`firelocal-cli`) | Beta | put/get/shell/flush/compact/stats + web console |
 | **Node.js** (`bindings/js`) | Beta | napi-rs; core API incl. batches & compaction |
 | **WASM** (`firelocal-wasm`) | Experimental | In-memory storage; persist via `exportSnapshot()` / `importSnapshot()` |
 | **Python** (`bindings/python`) | Experimental | ctypes over the C FFI |
@@ -119,7 +129,7 @@ None of the packages are published to registries yet; build from source.
 Honest notes on where the engine is today:
 
 - **Writes fsync per commit by default.** `Durability::Strict` bounds single-threaded write throughput to your disk's fsync rate. `Durability::Relaxed` defers fsync (bounded ~1MB loss window on crash, never corruption) for orders-of-magnitude more throughput; batches amortize the fsync either way.
-- **One process at a time.** The directory lock makes concurrent multi-process access fail fast rather than corrupt data — concurrent access is not supported.
+- **One writer process at a time.** The directory lock makes concurrent multi-process writes fail fast rather than corrupt data. Read-only observers (`reader::DbReader`, used by `firelocal console`) may attach to a live database without the lock.
 - **Rules support a subset** of the Firestore language (documented above). `resource.data`, functions, and CEL expressions are rejected at `load_rules` time.
 - **Sync is push-based and periodic**, via `sync_dirty()` or the `BackgroundSync` worker; there is no server-push real-time channel, remote deletions are not propagated, and the dirty set is in-memory (not persisted across restarts).
 - **WASM storage is in-memory** — persistence is the host app's job via snapshot export/import (e.g. to IndexedDB).

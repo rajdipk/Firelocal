@@ -7,6 +7,7 @@ pub mod field_value;
 pub mod index;
 pub mod listener;
 pub mod model;
+pub mod reader;
 pub mod rules;
 pub mod store;
 #[cfg(feature = "sync")]

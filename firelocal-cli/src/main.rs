@@ -1,3 +1,5 @@
+mod console;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use firelocal_core::FireLocal;
@@ -53,6 +55,16 @@ enum Commands {
     Compact {
         #[arg(short, long, default_value = ".")]
         db_path: String,
+    },
+    /// Serve a local web console (Firebase-style data browser).
+    ///
+    /// Read-write when the database is idle; attaches as a live read-only
+    /// follower when another process holds the lock.
+    Console {
+        #[arg(default_value = ".")]
+        db_path: String,
+        #[arg(short, long, default_value_t = 4400)]
+        port: u16,
     },
 }
 
@@ -279,6 +291,9 @@ fn main() -> Result<()> {
                 }
                 Err(e) => println!("{}: {}", "Error".red(), e),
             }
+        }
+        Commands::Console { db_path, port } => {
+            console::run(&db_path, port)?;
         }
     }
 

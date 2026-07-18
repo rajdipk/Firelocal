@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FireLocal Console</title>
+<style>
+  :root {
+    --bg: #14171c; --panel: #1c2129; --border: #2b3240; --text: #dde3ec;
+    --muted: #8a94a6; --accent: #ffa000; --green: #4caf50; --red: #ef5350;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.5 system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  header h1 { font-size: 16px; margin: 0; color: var(--accent); }
+  .badge { padding: 2px 10px; border-radius: 10px; font-size: 12px; font-weight: 600; }
+  .badge.rw { background: #1b3a1d; color: var(--green); }
+  .badge.ro { background: #3a2f1b; color: var(--accent); }
+  #dbpath { color: var(--muted); font-family: monospace; font-size: 12px; }
+  #stats { margin-left: auto; color: var(--muted); font-size: 12px; }
+  main { display: flex; height: calc(100vh - 49px); }
+  #sidebar { width: 340px; min-width: 220px; border-right: 1px solid var(--border); display: flex; flex-direction: column; }
+  #toolbar { display: flex; gap: 6px; padding: 8px; border-bottom: 1px solid var(--border); }
+  #prefix { flex: 1; }
+  input, textarea, button, label.chk { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 4px; padding: 6px 8px; font: inherit; }
+  textarea { font-family: monospace; font-size: 13px; }
+  button { cursor: pointer; background: var(--panel); }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: #14171c; border-color: var(--accent); font-weight: 600; }
+  button.danger { color: var(--red); }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  #keys { overflow-y: auto; flex: 1; }
+  .colgroup { padding: 6px 10px 2px; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
+  .key { padding: 5px 10px 5px 18px; cursor: pointer; font-family: monospace; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .key:hover { background: var(--panel); }
+  .key.sel { background: #253044; }
+  #content { flex: 1; display: flex; flex-direction: column; padding: 12px 16px; gap: 8px; overflow-y: auto; }
+  #dockey { font-family: monospace; font-size: 14px; color: var(--accent); min-height: 21px; }
+  #docval { flex: 1; min-height: 200px; resize: none; }
+  #actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  #admin { display: flex; gap: 8px; padding: 8px; border-top: 1px solid var(--border); }
+  #msg { font-size: 12px; min-height: 18px; }
+  #msg.ok { color: var(--green); } #msg.err { color: var(--red); }
+  label.chk { display: flex; align-items: center; gap: 5px; font-size: 12px; border: none; background: none; padding: 4px 0; }
+  .hint { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🔥 FireLocal Console</h1>
+  <span id="mode" class="badge ro">…</span>
+  <span id="dbpath"></span>
+  <span id="stats"></span>
+</header>
+<main>
+  <div id="sidebar">
+    <div id="toolbar">
+      <input id="prefix" placeholder="filter by key prefix…">
+      <label class="chk"><input type="checkbox" id="live" checked> live</label>
+    </div>
+    <div id="keys"></div>
+    <div id="admin">
+      <button id="newdoc">+ New</button>
+      <button id="flush">Flush</button>
+      <button id="compact">Compact</button>
+    </div>
+  </div>
+  <div id="content">
+    <div id="dockey"></div>
+    <textarea id="docval" spellcheck="false" placeholder="Select a document, or press + New"></textarea>
+    <div id="actions">
+      <button id="save" class="primary">Save</button>
+      <button id="del" class="danger">Delete</button>
+      <span id="msg"></span>
+    </div>
+    <div class="hint" id="rohint" hidden>Read-only: another process holds the database lock. The view follows its writes live.</div>
+  </div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let mode = "read-only", docs = [], selected = null, editingNew = false;
+
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || res.statusText);
+  return body;
+}
+
+function setMsg(text, ok) {
+  const m = $("msg");
+  m.textContent = text;
+  m.className = ok ? "ok" : "err";
+  if (text) setTimeout(() => { if (m.textContent === text) m.textContent = ""; }, 4000);
+}
+
+async function refreshInfo() {
+  const info = await api("/api/info");
+  mode = info.mode;
+  const badge = $("mode");
+  badge.textContent = mode === "read-write" ? "read-write" : "read-only (live)";
+  badge.className = "badge " + (mode === "read-write" ? "rw" : "ro");
+  $("dbpath").textContent = info.path;
+  $("stats").textContent =
+    `${info.documents} docs · ${info.sst_files} SSTs · WAL ${info.wal_bytes} B`;
+  const rw = mode === "read-write";
+  for (const id of ["save", "del", "newdoc", "flush", "compact"]) $(id).disabled = !rw;
+  $("rohint").hidden = rw;
+}
+
+function collectionOf(key) {
+  const i = key.lastIndexOf("/");
+  return i === -1 ? "(root)" : key.slice(0, i);
+}
+
+function renderKeys() {
+  const el = $("keys");
+  el.innerHTML = "";
+  let lastCol = null;
+  for (const d of docs) {
+    const col = collectionOf(d.key);
+    if (col !== lastCol) {
+      const g = document.createElement("div");
+      g.className = "colgroup";
+      g.textContent = col;
+      el.appendChild(g);
+      lastCol = col;
+    }
+    const k = document.createElement("div");
+    k.className = "key" + (d.key === selected ? " sel" : "");
+    k.textContent = d.key;
+    k.onclick = () => select(d.key);
+    el.appendChild(k);
+  }
+}
+
+function select(key) {
+  selected = key;
+  editingNew = false;
+  const doc = docs.find(d => d.key === key);
+  $("dockey").textContent = key;
+  if (doc && document.activeElement !== $("docval")) {
+    $("docval").value = JSON.stringify(doc.value, null, 2);
+  }
+  renderKeys();
+}
+
+async function refreshDocs() {
+  const prefix = $("prefix").value;
+  const body = await api("/api/docs?prefix=" + encodeURIComponent(prefix) + "&limit=1000");
+  docs = body.docs;
+  renderKeys();
+  if (selected && !editingNew) {
+    const doc = docs.find(d => d.key === selected);
+    if (doc && document.activeElement !== $("docval")) {
+      $("docval").value = JSON.stringify(doc.value, null, 2);
+    }
+  }
+}
+
+async function tick() {
+  try {
+    await refreshInfo();
+    if ($("live").checked || docs.length === 0) await refreshDocs();
+  } catch (e) { setMsg(e.message, false); }
+}
+
+$("prefix").oninput = () => refreshDocs().catch(e => setMsg(e.message, false));
+
+$("newdoc").onclick = () => {
+  editingNew = true;
+  selected = null;
+  const key = prompt("Document key (e.g. users/alice):");
+  if (!key) { editingNew = false; return; }
+  selected = key;
+  $("dockey").textContent = key;
+  $("docval").value = "{\n  \n}";
+  $("docval").focus();
+};
+
+$("save").onclick = async () => {
+  if (!selected) { setMsg("no document selected", false); return; }
+  let value;
+  try { value = JSON.parse($("docval").value); }
+  catch (e) { setMsg("invalid JSON: " + e.message, false); return; }
+  try {
+    await api("/api/doc", { method: "POST", body: JSON.stringify({ key: selected, value }) });
+    editingNew = false;
+    setMsg("saved " + selected, true);
+    await refreshDocs();
+  } catch (e) { setMsg(e.message, false); }
+};
+
+$("del").onclick = async () => {
+  if (!selected) { setMsg("no document selected", false); return; }
+  if (!confirm("Delete " + selected + "?")) return;
+  try {
+    await api("/api/doc?key=" + encodeURIComponent(selected), { method: "DELETE" });
+    setMsg("deleted " + selected, true);
+    selected = null;
+    $("dockey").textContent = "";
+    $("docval").value = "";
+    await refreshDocs();
+  } catch (e) { setMsg(e.message, false); }
+};
+
+$("flush").onclick = async () => {
+  try { await api("/api/flush", { method: "POST" }); setMsg("flushed memtable to SST", true); }
+  catch (e) { setMsg(e.message, false); }
+};
+
+$("compact").onclick = async () => {
+  try {
+    const r = await api("/api/compact", { method: "POST" });
+    setMsg(`compacted: ${r.files_before}→${r.files_after} files, ${r.tombstones_removed} tombstones removed`, true);
+  } catch (e) { setMsg(e.message, false); }
+};
+
+tick();
+setInterval(tick, 1500);
+</script>
+</body>
+</html>
