@@ -261,6 +261,19 @@ fn from_firestore_value(v: &Value) -> Option<Value> {
     if let Some(r) = obj.get("referenceValue") {
         return Some(r.clone());
     }
+    if let Some(g) = obj.get("geoPointValue") {
+        // {"latitude": .., "longitude": ..} (Firestore omits zero values).
+        let lat = g.get("latitude").cloned().unwrap_or(serde_json::json!(0.0));
+        let lng = g
+            .get("longitude")
+            .cloned()
+            .unwrap_or(serde_json::json!(0.0));
+        return Some(serde_json::json!({ "latitude": lat, "longitude": lng }));
+    }
+    if let Some(b) = obj.get("bytesValue") {
+        // Base64 string, as the REST API transmits it.
+        return Some(b.clone());
+    }
     if let Some(arr) = obj.get("arrayValue") {
         let values = arr
             .get("values")
@@ -308,6 +321,19 @@ fn map_from_firestore_json(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn firestore_specific_types_are_kept_as_json() {
+        let fields = json!({
+            "when": {"timestampValue": "2024-01-15T10:30:00Z"},
+            "where": {"geoPointValue": {"latitude": 22.5, "longitude": 88.3}},
+            "blob": {"bytesValue": "aGk="},
+            "ref": {"referenceValue": "projects/p/databases/(default)/documents/a/b"}
+        });
+        let back = map_from_firestore_json(fields.as_object().unwrap());
+        assert_eq!(back.len(), 4, "no field may be silently dropped");
+        assert_eq!(back["where"], json!({"latitude": 22.5, "longitude": 88.3}));
+    }
 
     #[test]
     fn all_json_types_roundtrip() {

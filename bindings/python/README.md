@@ -1,103 +1,58 @@
-# FireLocal Python Bindings
+# firelocal
 
-Python bindings for FireLocal - an offline-first database with Firestore API compatibility.
-
-## Installation
+A local-first document database for Python, with a Firestore-style API and optional sync to Cloud Firestore. Data lives in a folder on disk. Everything works offline, with no account and no server.
 
 ```bash
 pip install firelocal
 ```
 
-## Quick Start
+Wheels are built for CPython 3.9+ on Linux (manylinux x86_64/aarch64, musllinux x86_64), macOS (x86_64, arm64) and Windows (x64). The engine is Rust, and it releases the GIL while working.
+
+## Usage
 
 ```python
-from firelocal import FireLocal, server_timestamp, increment
+from firelocal import Database, FieldValue
 
-# Create database
-db = FireLocal("./data")
+with Database("./data") as db:
+    notes = db.collection("notes")
 
-# Write documents
-db.put("users/alice", {
-    "name": "Alice",
-    "age": 30,
-    "created": server_timestamp()
-})
+    ref = notes.add({"title": "Groceries", "tags": ["home"], "pinned": False})
+    ref.update({"tags": FieldValue.array_union("weekly")})
+    notes.document("welcome").set({"title": "Hello", "pinned": True})
 
-# Read documents
-user = db.get("users/alice")
-print(user)
+    for doc in notes.where("pinned", "==", True).order_by("title").get():
+        print(doc.id, doc.to_dict())
 
-# Batch operations
-batch = db.batch()
-batch.set("users/bob", {"name": "Bob"})
-batch.set("users/charlie", {"name": "Charlie"})
-batch.commit()
-
-# Compaction
-stats = db.compact()
-print(f"Saved {stats.size_reduction_percent:.1f}% space")
+    unsubscribe = notes.on_snapshot(lambda docs: print(len(docs), "notes"))
 ```
 
-## FieldValue Helpers
+- **References:** `db.collection(path)`, `db.document(path)`, `collection.document(id=None)`, `doc.collection(id)`, `doc.parent`.
+- **Writes:** `set(data)`, `update(partial)` (merge; raises `KeyError` if missing), `delete()`, `collection.add(data)`.
+- **FieldValue:** `increment(n)`, `array_union(*v)`, `array_remove(*v)`, `server_timestamp()`, `delete()`.
+- **Queries:** `where(field, op, value)` with `== != < <= > >= in not-in array-contains array-contains-any`, `order_by(field, "asc"|"desc")`, `limit(n)`, `offset(n)`, `get()` → list of `DocumentSnapshot` (`id`, `exists`, `to_dict()`, `get(field)`).
+- **Listeners:** `on_snapshot(callback)` on queries and documents returns `unsubscribe()`. Callbacks run after the write completes, so they may read or write the database.
+- **Batches:** `db.batch().set(ref, data).delete(ref).commit()` (atomic).
+- **Errors:** a security-rules denial raises `firelocal.PermissionDeniedError` (a `RuntimeError`).
+- **Low level:** `firelocal.FireLocal(path)` gives `put`/`get`/`delete` on dicts by path.
+
+## Sync with Firestore
 
 ```python
-from firelocal import (
-    server_timestamp,
-    increment,
-    array_union,
-    array_remove,
-    delete_field,
+db.enable_sync(
+    "my-project",
+    auth_token=token,                  # OAuth2 access token or Firebase ID token
+    # emulator_host="127.0.0.1:8080",  # use the Firestore emulator instead
+    # conflict_resolution="last-write-wins" | "client-wins" | "server-wins",
 )
-
-# Server timestamp
-db.put("posts/1", {
-    "title": "Hello",
-    "created_at": server_timestamp()
-})
-
-# Increment counter
-db.put("stats/views", {
-    "count": increment(1)
-})
-
-# Array operations
-db.put("users/alice", {
-    "tags": array_union(["python", "rust"])
-})
+db.start_sync(["notes"], interval=30)        # background thread
+report = db.sync_now(["notes"])              # {'pushed', 'updated', 'deleted', 'kept_local'}
+print(db.pending_count)
 ```
 
-## API Reference
+Every write made while sync is enabled is queued durably, deletes included, so it survives crashes and restarts.
 
-### FireLocal
-
-- `__init__(path: str)` - Create database instance
-- `put(key: str, value: dict)` - Write document
-- `get(key: str) -> dict` - Read document
-- `delete(key: str)` - Delete document
-- `batch() -> WriteBatch` - Create write batch
-- `compact() -> CompactionStats` - Run compaction
-- `flush()` - Flush memtable to SST
-
-### WriteBatch
-
-- `set(path: str, data: dict)` - Add set operation
-- `update(path: str, data: dict)` - Add update operation
-- `delete(path: str)` - Add delete operation
-- `commit()` - Commit batch atomically
-
-## Development
-
-```bash
-# Install dev dependencies
-pip install -e ".[dev]"
-
-# Run tests
-pytest tests/
-
-# Run with coverage
-pytest --cov=firelocal tests/
-```
+See the [main README](https://github.com/rajdipk/Firelocal#readme) for how sync works, the limitations and a comparison with alternatives.
 
 ## License
 
-MIT License
+MIT

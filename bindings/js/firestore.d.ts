@@ -99,6 +99,7 @@ export declare class Database {
   enableSync(options: SyncOptions): void;
   syncNow(collections?: string[]): Promise<native.SyncReport>;
   startSync(options?: StartSyncOptions): () => void;
+  markCollectionPending(collection: string): number;
   readonly pendingCount: number;
   flush(): void;
   compact(): native.CompactionStats;

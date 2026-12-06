@@ -210,14 +210,15 @@ impl FireLocal {
     /// on the event loop with the result now and after every change.
     /// Returns an id for `unlisten`.
     #[napi(ts_args_type = "queryJson: string, callback: (resultJson: string) => void")]
-    pub fn listen(&self, env: Env, query_json: String, callback: JsFunction) -> Result<u32> {
+    pub fn listen(&self, query_json: String, callback: JsFunction) -> Result<u32> {
         let q: StructuredQuery = serde_json::from_str(&query_json).map_err(err)?;
-        let mut tsfn: ThreadsafeFunction<String, ErrorStrategy::Fatal> = callback
+        let tsfn: ThreadsafeFunction<String, ErrorStrategy::Fatal> = callback
             .create_threadsafe_function(0, |ctx: ThreadSafeCallContext<String>| {
                 ctx.env.create_string(&ctx.value).map(|v| vec![v])
             })?;
-        // A listener alone must not keep the process alive.
-        tsfn.unref(&env)?;
+        // Like the Firestore SDK, an active listener keeps the process alive
+        // until it is unsubscribed or the database is closed (both drop the
+        // callback, releasing this function).
         let mut guard = lock_inner(&self.inner)?;
         let db = guard.as_mut().ok_or_else(closed_error)?;
         let id = db.listen(
@@ -273,6 +274,17 @@ impl FireLocal {
             inner: self.inner.clone(),
             collections,
         })
+    }
+
+    /// Queue every existing document in `collection` for upload (for data
+    /// written before sync was enabled). Returns how many were queued.
+    #[napi]
+    pub fn mark_collection_pending(&self, collection: String) -> Result<u32> {
+        let mut guard = lock_inner(&self.inner)?;
+        let db = guard.as_mut().ok_or_else(closed_error)?;
+        db.mark_collection_pending(&collection)
+            .map(|n| n as u32)
+            .map_err(err)
     }
 
     /// Number of local changes not yet pushed.

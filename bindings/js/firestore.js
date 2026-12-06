@@ -274,6 +274,10 @@ class Database {
     if (timer.unref) timer.unref();
     return () => clearInterval(timer);
   }
+  /** Queue existing documents written before sync was enabled. */
+  markCollectionPending(collection) {
+    return this._native.markCollectionPending(collection);
+  }
   /** Local changes not yet pushed. */
   get pendingCount() {
     return this._native.pendingCount();

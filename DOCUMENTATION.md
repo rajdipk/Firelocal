@@ -52,26 +52,32 @@ fn main() -> std::io::Result<()> {
 
 ## Installation
 
-None of the packages are published to registries yet — build from source.
+```bash
+cargo add firelocal-core        # Rust
+npm install firelocal           # Node.js 18+
+pip install firelocal           # Python 3.9+
+cargo install firelocal-cli     # CLI + web console
+```
+
+Until the first registry release, build from source:
 
 ```bash
-# Rust (path or git dependency)
+# Rust (git dependency)
 firelocal-core = { git = "https://github.com/rajdipk/Firelocal.git" }
 
 # CLI
 cargo install --path firelocal-cli
 
-# Node.js binding (requires Rust toolchain + napi)
-cd bindings/js && npm install && npm run build
+# Node.js (requires a Rust toolchain)
+cd bindings/js && npm ci && npm run build
 
-# WASM package (requires wasm-pack)
+# Python (requires a Rust toolchain; maturin builds the extension)
+pip install ./bindings/python
+
+# WASM (requires wasm-pack)
 cd firelocal-wasm && wasm-pack build --target web
 
-# Python binding (loads the C library built by cargo)
-cargo build --release -p firelocal-core
-cd bindings/python && pip install -e .
-
-# Dart binding
+# Dart / .NET (experimental, over the C FFI)
 cargo build --release -p firelocal-core
 export FIRELOCAL_LIBRARY_PATH=/path/to/target/release/libfirelocal_core.so
 ```
@@ -82,7 +88,7 @@ export FIRELOCAL_LIBRARY_PATH=/path/to/target/release/libfirelocal_core.so
 
 ### Documents and paths
 
-A document is a JSON value stored at a slash-separated path: `users/alice`, `users/alice/posts/p1`. Path segments may contain alphanumerics, `_`, `-` and `.`. The parent path of a document is its **collection** (`users/alice/posts/p1` belongs to `users/alice/posts`).
+A document is a JSON value stored at a slash-separated path: `users/alice`, `users/alice/posts/p1`. Path segments follow Firestore's document-id rules: any characters except `/` and control characters, at most 1500 bytes, not `.` or `..`, and not of the form `__name__` (reserved; FireLocal keeps its own bookkeeping under `__firelocal__/`). The parent path of a document is its **collection** (`users/alice/posts/p1` belongs to `users/alice/posts`).
 
 Two document layouts are queryable:
 
@@ -218,75 +224,110 @@ Semantics: **deny by default** once rules are loaded; **allow all** when no rule
 
 ## Queries and Listeners
 
+The high-level `api::Database` handle mirrors Firestore. It is `Clone + Send + Sync`, so store it in app state and share it across threads:
+
 ```rust
-use firelocal_core::index::{QueryAst, QueryOperator};
+use firelocal_core::api::Database;
 use serde_json::json;
 
-let admins = db.query(&QueryAst {
-    collection: Some("users".to_string()),
-    field: "role".to_string(),
-    operator: QueryOperator::Equal(json!("admin")),
-})?;
+let db = Database::open("./data")?;
+let users = db.collection("users");
+
+users.doc("alice").set(json!({"name": "Alice", "age": 30, "address": {"city": "Kolkata"}}))?;
+
+let q = users
+    .where_("age", ">=", json!(18))?
+    .where_("address.city", "==", json!("Kolkata"))?   // nested field
+    .order_by("age", "desc")?
+    .limit(10);
+let docs = q.get()?;
+
+let reg = q.on_snapshot(|docs| println!("{} matching users", docs.len()));
+let doc_reg = users.doc("alice").on_snapshot(|doc| println!("alice: {doc:?}"));
+reg.remove();
+doc_reg.remove();
 ```
 
-Operators: `Equal` (served by an inverted index), plus `In`, `NotIn`, `ArrayContains`, `ArrayContainsAny`, `LessThan(OrEqual)`, `GreaterThan(OrEqual)` (served by a collection scan + predicate filter). All results are post-filtered against the actual document content, and per-document `list` permission is enforced.
+Operators: `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not-in`, `array-contains`, `array-contains-any`. A top-level `==` filter is served by the inverted index. Everything else is evaluated over the collection. Semantics follow Firestore:
 
-The higher-level API mirrors Firestore ergonomics:
+- a document missing a filtered field never matches, including for `!=`
+- range filters only match values of the same type
+- documents missing an `order_by` field are excluded
+- values of mixed types order as null < bool < number < string < array < object
+- ties are broken by document path
 
-```rust
-use firelocal_core::api::CollectionReference;
-use std::sync::{Arc, Mutex};
+Per-document `list` permission is enforced.
 
-let db = Arc::new(Mutex::new(FireLocal::new("./data")?));
-let users = CollectionReference::new(db.clone(), "users".to_string());
+Under the hood, `FireLocal::run_query(&StructuredQuery)` executes queries. The single-field `FireLocal::query(&QueryAst)` remains available.
 
-users.doc("alice").set(json!({"name": "Alice", "active": true}))?;
-let doc = users.doc("alice").get();
-
-let query = users.where_eq("active", json!(true));
-let listener_id = query.on_snapshot(|docs| {
-    println!("{} active users", docs.len());
-});
-```
-
-Listeners run synchronously after every committed write.
+**Listeners** fire once on registration and again whenever their result changes. In Rust, callbacks run synchronously inside the write that triggered them, while the database is locked, so a callback must not call back into the same `Database`. Hand the data to a channel instead. The Node and Python bindings deliver callbacks after the write, so they have no such restriction.
 
 ---
 
 ## Sync with Firestore
 
-No remote is configured by default — sync calls return `Unsupported` until you set one:
+Sync is opt-in. Configure a remote at startup, before writing; it does no network I/O:
 
 ```rust
 use firelocal_core::sync::firebase::FirebaseClient;
+use firelocal_core::sync::ConflictResolution;
 
-// reads FIREBASE_PROJECT_ID / FIREBASE_AUTH_TOKEN from env or .env
-db.set_remote_store(Box::new(FirebaseClient::new()));
+// From env / .env: FIREBASE_PROJECT_ID, FIREBASE_AUTH_TOKEN, FIRESTORE_EMULATOR_HOST
+db.enable_sync(FirebaseClient::new());
+// or explicitly:
+// FirebaseClient::with_project("my-project", "(default)").with_auth_token(token)
+// FirebaseClient::with_project("demo", "(default)").with_emulator("127.0.0.1:8080")
 
-db.sync_push("users/alice")?;  // local -> Firestore
-db.sync_pull("users/alice")?;  // Firestore -> local (goes through put + rules)
+db.lock().set_conflict_resolution(ConflictResolution::LastWriteWins);
 
-// Every put/batch write marks the document dirty; push them all at once:
-let pushed = db.sync_dirty()?;   // failures stay marked for the next attempt
-println!("pushed {pushed}, {} still pending", db.dirty_count());
+let report = db.sync_now(&["users", "todos"])?;   // push pending, then pull
+println!("{report:?}, {} still pending", db.lock().pending_count());
 ```
+
+### The outbox
+
+While a remote is configured, every write (`put`, `delete`, batches, transactions, `update`) also writes a pending-change marker. The marker lives under the reserved key prefix `__firelocal__/outbox/` *in the same WAL record* as the write, so the change and its marker are durable together or not at all. Pending changes therefore survive crashes, restarts, flushes and compaction, and they include deletes.
+
+- `sync_push_pending()` pushes each pending change in path order (a set uploads the current document; a delete deletes remotely) and clears each marker after the remote accepts it. It stops at the first failure, which usually means you're offline, and leaves the rest queued.
+- `sync_pull(path)` and `sync_pull_collection(collection)` apply remote state locally *without* marking it pending, so pulled data is never echoed back. A collection pull also deletes local documents the remote no longer has, unless they hold a pending change that wins.
+- `sync_collections(&[...])` pushes, then pulls each collection.
+- `pending_count()` and `pending_changes()` show what's queued.
+- `mark_collection_pending(collection)` queues pre-existing documents. Writes made before a remote was configured are not tracked, and a pull would treat them as remotely deleted.
+
+### Conflicts
+
+A conflict is a document with a pending local change and a remote version at pull time. Conflicts are resolved per document:
+
+| Strategy | Outcome |
+|---|---|
+| `LastWriteWins` (default) | The newer write wins: the local write time vs. the remote `updateTime`. A missing or untimed remote never beats a local change. Relies on reasonably synchronized clocks. |
+| `ClientWins` | The pending local change always wins and is pushed next. |
+| `ServerWins` | The remote always wins; the local change is discarded. |
 
 ### Background sync
 
 ```rust
-use firelocal_core::sync::background::BackgroundSync;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
-let db = Arc::new(Mutex::new(db));
-let worker = BackgroundSync::start(db.clone(), Duration::from_secs(30));
-// ... application writes through `db` as usual ...
-worker.stop(); // or just drop it
+let worker = db.start_background_sync(Duration::from_secs(30), &["users", "todos"]);
+// ... app writes through `db` as usual ...
+drop(worker); // stops it
 ```
 
-The worker pushes all dirty documents every interval. Limitations: the dirty set is in-memory (writes made before a crash are re-pushed only when next written), deletions are not propagated, and there is no server-push real-time channel.
+The worker syncs immediately, then every interval. It holds the database mutex for the whole pass, network I/O included. `FirebaseClient` uses a 30-second request timeout.
 
-All JSON types round-trip (nested maps, arrays, null, ints, doubles, bools, strings). Custom backends implement the `RemoteStore` trait.
+### Firestore mapping
+
+Plain JSON round-trips exactly: nested maps, arrays, null, ints, doubles, bools and strings. Firestore-only types come back as JSON and are written back as JSON:
+
+- timestamps become RFC 3339 strings
+- references become path strings
+- geopoints become `{latitude, longitude}`
+- bytes become base64 strings
+
+Remote documents whose ids FireLocal can't store (for example `..`) are skipped with a warning.
+
+### Custom backends
+
+Implement `sync::RemoteStore` (`push`, `delete`, `pull`, `list`) to sync with anything. `sync::MemoryRemoteStore` is an in-process reference implementation, used by the tests and by `examples/sync_demo.rs`.
 
 ---
 
@@ -341,11 +382,11 @@ the lock, so it is safe to point at a production directory.
 
 | Binding | Location | Status | Notes |
 |---------|----------|--------|-------|
-| Node.js | `bindings/js` | Beta | napi-rs; `FireLocal`, `WriteBatch`, compaction, FieldValue helpers; call `close()` when done — on Windows the database directory cannot be deleted while it is open |
-| WASM | `firelocal-wasm` | Experimental | In-memory; `exportSnapshot()`/`importSnapshot()` for persistence; `loadRules`, `setAuthUid`, `compact`, `stats` |
-| Python | `bindings/python` | Experimental | ctypes over the C FFI; context-manager support |
-| Dart | `bindings/dart` | Experimental | dart:ffi; locate the library via `FIRELOCAL_LIBRARY_PATH` |
-| C#/.NET | `bindings/dotnet` | Experimental | P/Invoke wrapper |
+| Node.js | `bindings/js` (npm `firelocal`) | Beta | napi-rs native module + Firestore-style `firestore.js` layer; sync; listeners delivered on the event loop; call `close()` before deleting the directory (Windows) |
+| Python | `bindings/python` (PyPI `firelocal`) | Beta | PyO3 extension (abi3 wheels); `Database` API plus the low-level `FireLocal` class; sync; the GIL is released during engine calls |
+| WASM | `firelocal-wasm` | Experimental | In-memory; `exportSnapshot()`/`importSnapshot()` for persistence; no sync |
+| Dart | `bindings/dart` | Experimental | dart:ffi over the C ABI; locate the library via `FIRELOCAL_LIBRARY_PATH` |
+| C#/.NET | `bindings/dotnet` | Experimental | P/Invoke over the C ABI |
 
 ### C FFI
 
@@ -377,10 +418,10 @@ The C ABI (used by Python/Dart/.NET) is defined in `firelocal-core/src/ffi.rs`:
 ## FAQ
 
 **Is FireLocal production-ready?**
-It is beta software. The engine has crash-recovery and restart regression tests, a deny-by-default rules engine, and honest observability — but it has not had production burn-in, and reads/writes are not yet optimized (linear SST scans, fsync per write). Evaluate against the limitations in the README.
+It is beta software. The engine has crash-recovery and restart regression tests, a deny-by-default rules engine, and honest observability — but it has not had production burn-in. Evaluate against the limitations in the README.
 
 **Is it a drop-in replacement for the Firestore SDK?**
-No. The API is Firestore-*style* (paths, batches, transactions, rules), not wire-compatible. The rules language is a documented subset.
+No. The API is Firestore-*style* (collections, queries, listeners, batches, transactions, rules) and it can sync with Firestore over the REST API, but it does not speak Firestore's client wire protocol. The rules language is a documented subset.
 
 **How do concurrent applications use it?**
 They don't, across processes — the directory lock enforces a single process. Within a process, share one handle behind a mutex (bindings do this for you).

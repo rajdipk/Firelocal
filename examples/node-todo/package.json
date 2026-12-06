@@ -1,0 +1,12 @@
+{
+  "name": "firelocal-example-node-todo",
+  "private": true,
+  "description": "Offline-first todo web app on FireLocal, with optional Firestore sync",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "firelocal": "file:../../bindings/js"
+  }
+}

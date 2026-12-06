@@ -306,6 +306,10 @@ impl Engine {
         Ok(d)
     }
 
+    fn mark_collection_pending(&self, py: Python<'_>, collection: String) -> PyResult<usize> {
+        self.with(py, move |db| db.mark_collection_pending(&collection))
+    }
+
     fn pending_count(&self, py: Python<'_>) -> PyResult<usize> {
         self.with(py, |db| Ok(db.pending_count()))
     }

@@ -90,6 +90,11 @@ export declare class FireLocal {
    * main thread; resolves with a report.
    */
   syncNow(collections: Array<string>): Promise<SyncReport>
+  /**
+   * Queue every existing document in `collection` for upload (for data
+   * written before sync was enabled). Returns how many were queued.
+   */
+  markCollectionPending(collection: string): number
   /** Number of local changes not yet pushed. */
   pendingCount(): number
   /** Run compaction */

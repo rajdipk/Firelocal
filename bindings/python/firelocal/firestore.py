@@ -288,6 +288,11 @@ class Database:
         pushed, updated, deleted, kept_local."""
         return self._engine.sync_now(list(collections or []))
 
+    def mark_collection_pending(self, collection: str) -> int:
+        """Queue every existing document in ``collection`` for upload (for
+        data written before sync was enabled). Returns how many."""
+        return self._engine.mark_collection_pending(collection)
+
     @property
     def pending_count(self) -> int:
         """Local changes not yet pushed."""
