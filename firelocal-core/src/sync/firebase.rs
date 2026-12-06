@@ -31,7 +31,7 @@ impl FirebaseClient {
     /// - `FIRESTORE_EMULATOR_HOST`: e.g. `127.0.0.1:8080`; when set, requests
     ///   go to the emulator over plain HTTP.
     pub fn new() -> Self {
-        dotenv::dotenv().ok();
+        dotenvy::dotenv().ok();
         let project_id =
             env::var("FIREBASE_PROJECT_ID").unwrap_or_else(|_| "demo-project".to_string());
         let database_id =

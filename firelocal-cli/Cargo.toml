@@ -2,9 +2,21 @@
 name = "firelocal-cli"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.87"
+description = "Command-line shell and local web console for FireLocal databases"
+license = "MIT"
+repository = "https://github.com/rajdipk/Firelocal"
+homepage = "https://github.com/rajdipk/Firelocal"
+readme = "../README.md"
+keywords = ["firestore", "database", "cli", "console", "offline-first"]
+categories = ["command-line-utilities", "database"]
+
+[[bin]]
+name = "firelocal"
+path = "src/main.rs"
 
 [dependencies]
-firelocal-core = { path = "../firelocal-core" }
+firelocal-core = { path = "../firelocal-core", version = "0.1.0" }
 clap = { version = "4.5", features = ["derive"] }
 rustyline = "14.0"
 anyhow = "1.0"

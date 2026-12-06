@@ -63,7 +63,7 @@ impl FireLocalConfig {
         }
 
         // Load environment variables from .env
-        if let Err(e) = dotenv::from_path(&env_path) {
+        if let Err(e) = dotenvy::from_path(&env_path) {
             eprintln!("Warning: Could not load .env file: {}", e);
         }
 
