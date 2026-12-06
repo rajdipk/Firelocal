@@ -1,0 +1,23 @@
+[package]
+name = "firelocal-py"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Python extension module for FireLocal (built with maturin)"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+firelocal-core = { path = "../../firelocal-core" }
+pyo3 = { version = "0.22", features = ["extension-module", "abi3-py39"] }
+serde_json = "1.0"
+
+# Built by maturin, outside the root workspace (an extension-module crate
+# cannot link as part of a plain `cargo build --workspace` on macOS).
+[workspace]
+
+[profile.release]
+lto = true
+codegen-units = 1

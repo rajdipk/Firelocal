@@ -30,7 +30,6 @@
 //! the same `Database` (it would deadlock). Hand the data off to a channel
 //! or your UI framework instead.
 
-use crate::field_value::{process_field_values, FieldValue};
 use crate::model::Document;
 use crate::query::{Direction, Filter, FilterOp, OrderBy, StructuredQuery};
 use crate::transaction::{Transaction, WriteBatch};
@@ -312,37 +311,7 @@ impl DocumentRef {
     /// `FieldValue` sentinels, including `FieldValue::delete()`.
     pub fn update(&self, data: Value) -> io::Result<()> {
         let patch = to_object(data)?;
-        let mut db = self.db.lock();
-        let existing = db
-            .get(&self.path)?
-            .and_then(|b| crate::parse_doc(&self.path, &b))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("cannot update missing document '{}'", self.path),
-                )
-            })?;
-        // Keys set to `FieldValue::delete()` are dropped from the patch by
-        // `process_field_values`; remember them to remove from the result.
-        let deleted: Vec<String> = patch
-            .iter()
-            .filter(|(_, v)| {
-                matches!(
-                    serde_json::from_value::<FieldValue>((*v).clone()),
-                    Ok(FieldValue::Delete)
-                )
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        let mut patch = patch;
-        process_field_values(&mut patch, Some(&existing.fields));
-        let mut merged = existing.fields;
-        merged.extend(patch);
-        for k in deleted {
-            merged.remove(&k);
-        }
-        let bytes = serde_json::to_vec(&merged).map_err(|e| invalid(e.to_string()))?;
-        db.put(self.path.clone(), bytes)
+        self.db.lock().update_fields(&self.path, patch)
     }
 
     pub fn delete(&self) -> io::Result<()> {

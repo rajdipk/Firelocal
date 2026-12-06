@@ -1209,6 +1209,47 @@ impl<S: Storage> FireLocal<S> {
         self.put(key, json_str.into_bytes())
     }
 
+    /// Merge `patch`'s top-level fields into an existing document
+    /// (Firestore `update`). Fails with `NotFound` if the document does not
+    /// exist. `FieldValue` sentinels are applied, including
+    /// `FieldValue::delete()` to remove a field.
+    pub fn update_fields(
+        &mut self,
+        key: &str,
+        mut patch: serde_json::Map<String, serde_json::Value>,
+    ) -> io::Result<()> {
+        let existing = self
+            .get(key)?
+            .and_then(|b| parse_doc(key, &b))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("cannot update missing document '{key}'"),
+                )
+            })?;
+        // `process_field_values` drops keys whose sentinel is a delete;
+        // remember them so they are removed from the merged result too.
+        let deleted: Vec<String> = patch
+            .iter()
+            .filter(|(_, v)| {
+                matches!(
+                    serde_json::from_value::<field_value::FieldValue>((*v).clone()),
+                    Ok(field_value::FieldValue::Delete)
+                )
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        process_field_values(&mut patch, Some(&existing.fields));
+        let mut merged = existing.fields;
+        merged.extend(patch);
+        for k in deleted {
+            merged.remove(&k);
+        }
+        let bytes = serde_json::to_vec(&merged)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        self.put(key.to_string(), bytes)
+    }
+
     /// Get the current configuration
     pub fn config(&self) -> Option<&FireLocalConfig> {
         self.config.as_ref()

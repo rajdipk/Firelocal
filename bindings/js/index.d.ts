@@ -12,6 +12,24 @@ export interface CompactionStats {
   sizeBefore: number
   sizeAfter: number
 }
+export interface SyncReport {
+  pushed: number
+  updated: number
+  deleted: number
+  keptLocal: number
+}
+export interface FirestoreOptions {
+  /** Firebase project id. */
+  projectId: string
+  /** Database id; defaults to "(default)". */
+  databaseId?: string
+  /** Bearer token (OAuth2 access token or Firebase ID token). */
+  authToken?: string
+  /** e.g. "127.0.0.1:8080" to use the Firestore emulator. */
+  emulatorHost?: string
+  /** "last-write-wins" (default), "client-wins" or "server-wins". */
+  conflictResolution?: string
+}
 /** FieldValue helpers */
 export declare function serverTimestamp(): string
 export declare function increment(n: number): string
@@ -47,6 +65,33 @@ export declare class FireLocal {
   batch(): WriteBatch
   /** Commit a write batch atomically */
   commitBatch(batch: WriteBatch): void
+  /** Create or overwrite a document, applying FieldValue sentinels. */
+  set(path: string, dataJson: string): void
+  /** Merge top-level fields into an existing document (fails if missing). */
+  update(path: string, patchJson: string): void
+  /** All documents directly in a collection, as JSON `[{path,id,data}]`. */
+  listDocuments(collection: string): string
+  /** Run a structured query given as JSON; returns `[{path,id,data}]`. */
+  runQuery(queryJson: string): string
+  /**
+   * Register a listener; `callback(resultJson)` is invoked asynchronously
+   * on the event loop with the result now and after every change.
+   * Returns an id for `unlisten`.
+   */
+  listen(queryJson: string, callback: (resultJson: string) => void): number
+  unlisten(id: number): void
+  /**
+   * Sync with Cloud Firestore (or its emulator) over the REST API.
+   * Tracking of local changes starts now; call before writing.
+   */
+  enableFirestoreSync(options: FirestoreOptions): void
+  /**
+   * Push pending changes, then pull the given collections. Runs off the
+   * main thread; resolves with a report.
+   */
+  syncNow(collections: Array<string>): Promise<SyncReport>
+  /** Number of local changes not yet pushed. */
+  pendingCount(): number
   /** Run compaction */
   compact(): CompactionStats
 }
