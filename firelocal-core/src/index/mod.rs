@@ -95,6 +95,9 @@ pub trait IndexProvider: Send + Sync {
 
     /// Query documents using the index
     fn query(&self, query: &QueryAst) -> Result<Vec<String>>;
+
+    /// Paths of every indexed document directly inside `collection`.
+    fn list(&self, collection: &str) -> Result<Vec<String>>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

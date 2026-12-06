@@ -7,6 +7,7 @@ pub mod field_value;
 pub mod index;
 pub mod listener;
 pub mod model;
+pub mod query;
 pub mod reader;
 pub mod rules;
 pub mod store;
@@ -21,6 +22,7 @@ use crate::index::basic_index::BasicIndexProvider;
 use crate::index::{IndexProvider, QueryAst};
 use crate::listener::{ListenerManager, SnapshotCallback};
 use crate::model::Document;
+use crate::query::StructuredQuery;
 use crate::rules::ast::RequestContext;
 use crate::rules::RulesEngine;
 use crate::store::compaction::CompactionStats;
@@ -29,7 +31,10 @@ use crate::store::memtable::{Entry, LookupResult, Memtable};
 use crate::store::sst::{SstBuilder, SstReader, SstSearchResult};
 use crate::store::wal::{WalOp, WalRecord, WriteAheadLog};
 #[cfg(feature = "sync")]
-use crate::sync::{RemoteStore, SyncManager};
+use crate::sync::{
+    ConflictResolution, PendingChange, PendingOp, PullStats, RemoteDocument, RemoteStore,
+    SyncReport,
+};
 use crate::transaction::{BatchOperation, Transaction, WriteBatch};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -38,6 +43,54 @@ use std::sync::{Arc, Mutex};
 
 /// Flush the memtable to an SST once it grows past this many bytes.
 pub const DEFAULT_MEMTABLE_FLUSH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Key prefix reserved for engine-internal records (e.g. the sync outbox).
+/// User document paths can never start with it: Firestore reserves ids of
+/// the form `__.*__`, and so does FireLocal's path validation.
+pub const INTERNAL_PREFIX: &str = "__firelocal__/";
+
+/// Prefix of the persistent sync outbox: `__firelocal__/outbox/<doc path>`.
+#[cfg(feature = "sync")]
+const OUTBOX_PREFIX: &str = "__firelocal__/outbox/";
+
+/// True for keys the engine stores for itself rather than user documents.
+pub fn is_internal_key(key: &str) -> bool {
+    key.starts_with(INTERNAL_PREFIX)
+}
+
+#[cfg(feature = "sync")]
+fn outbox_key(path: &str) -> String {
+    format!("{OUTBOX_PREFIX}{path}")
+}
+
+/// Apply one stored entry for an outbox key to the in-memory outbox mirror.
+#[cfg(feature = "sync")]
+fn apply_outbox_entry(outbox: &mut BTreeMap<String, PendingChange>, key: &str, entry: &Entry) {
+    let Some(path) = key.strip_prefix(OUTBOX_PREFIX) else {
+        return;
+    };
+    match entry {
+        Entry::Put(bytes) => match serde_json::from_slice::<PendingChange>(bytes) {
+            Ok(change) => {
+                outbox.insert(path.to_string(), change);
+            }
+            Err(e) => log::warn!("ignoring unreadable outbox entry for '{path}': {e}"),
+        },
+        Entry::Delete => {
+            outbox.remove(path);
+        }
+    }
+}
+
+fn wal_op_key(op: &WalOp) -> &str {
+    match op {
+        WalOp::Put { key, .. } | WalOp::Delete { key } => key,
+    }
+}
+
+fn invalid_input(e: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
+}
 
 /// Maximum operations per write batch.
 pub const MAX_BATCH_OPERATIONS: usize = 1000;
@@ -90,9 +143,12 @@ pub struct FireLocal<S: Storage = StdStorage> {
     memtable_flush_bytes: usize,
     durability: Durability,
     #[cfg(feature = "sync")]
-    sync: Option<SyncManager>,
+    remote: Option<Box<dyn RemoteStore>>,
     #[cfg(feature = "sync")]
-    dirty_keys: std::collections::HashSet<String>,
+    conflict_resolution: ConflictResolution,
+    /// In-memory mirror of the persisted outbox: doc path -> pending change.
+    #[cfg(feature = "sync")]
+    outbox: BTreeMap<String, PendingChange>,
     config: Option<FireLocalConfig>,
     // Held for the lifetime of this instance so a second process cannot
     // open the same database directory and corrupt the WAL.
@@ -198,6 +254,8 @@ impl<S: Storage> FireLocal<S> {
         let index: Arc<dyn IndexProvider> = Arc::new(BasicIndexProvider::new());
         let mut versions = HashMap::new();
         let mut version_counter = 0u64;
+        #[cfg(feature = "sync")]
+        let mut outbox = BTreeMap::new();
 
         for handle in &ssts_oldest_first {
             let entries = match handle.reader.lock() {
@@ -207,6 +265,11 @@ impl<S: Storage> FireLocal<S> {
             match entries {
                 Ok(entries) => {
                     for (key, entry) in entries {
+                        if is_internal_key(&key) {
+                            #[cfg(feature = "sync")]
+                            apply_outbox_entry(&mut outbox, &key, &entry);
+                            continue;
+                        }
                         version_counter += 1;
                         versions.insert(key.clone(), version_counter);
                         Self::apply_entry_to_index(&*index, &key, &entry);
@@ -216,6 +279,11 @@ impl<S: Storage> FireLocal<S> {
             }
         }
         for (key, entry) in memtable.iter() {
+            if is_internal_key(key) {
+                #[cfg(feature = "sync")]
+                apply_outbox_entry(&mut outbox, key, entry);
+                continue;
+            }
             version_counter += 1;
             versions.insert(key.clone(), version_counter);
             Self::apply_entry_to_index(&*index, key, entry);
@@ -240,9 +308,11 @@ impl<S: Storage> FireLocal<S> {
             memtable_flush_bytes: DEFAULT_MEMTABLE_FLUSH_BYTES,
             durability: Durability::default(),
             #[cfg(feature = "sync")]
-            sync: None,
+            remote: None,
             #[cfg(feature = "sync")]
-            dirty_keys: std::collections::HashSet::new(),
+            conflict_resolution: ConflictResolution::default(),
+            #[cfg(feature = "sync")]
+            outbox,
             config: None,
             _db_lock: db_lock,
         })
@@ -279,10 +349,23 @@ impl<S: Storage> FireLocal<S> {
         }
     }
 
-    /// Configure a remote store for sync operations.
+    /// Configure a remote store and start tracking local changes for sync.
+    ///
+    /// From this call on, every write also records a pending-change marker
+    /// in the same atomic WAL record, so unpushed changes (including
+    /// deletes) survive crashes and restarts. Call it at startup, before the
+    /// app writes: it does no network I/O. Writes made while no remote is
+    /// configured are not tracked; use [`Self::mark_collection_pending`] to
+    /// enqueue pre-existing data.
     #[cfg(feature = "sync")]
     pub fn set_remote_store(&mut self, remote: Box<dyn RemoteStore>) {
-        self.sync = Some(SyncManager::new(remote));
+        self.remote = Some(remote);
+    }
+
+    /// Choose how pulls resolve documents that have unpushed local changes.
+    #[cfg(feature = "sync")]
+    pub fn set_conflict_resolution(&mut self, strategy: ConflictResolution) {
+        self.conflict_resolution = strategy;
     }
 
     /// Set the authenticated user for security-rules evaluation
@@ -393,8 +476,7 @@ impl<S: Storage> FireLocal<S> {
     }
 
     pub fn put(&mut self, key: String, value: Vec<u8>) -> io::Result<()> {
-        validation::validate_path(&key)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        validation::validate_path(&key).map_err(invalid_input)?;
         validation::validate_data_size(&value)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
         validation::validate_json(&value)
@@ -406,42 +488,96 @@ impl<S: Storage> FireLocal<S> {
             "create"
         };
         self.check_rules(&key, operation)?;
+        self.commit_ops(vec![WalOp::Put { key, value }], true)
+    }
+
+    pub fn delete(&mut self, key: String) -> io::Result<()> {
+        validation::validate_path(&key).map_err(invalid_input)?;
+        self.check_rules(&key, "delete")?;
+        self.commit_ops(vec![WalOp::Delete { key }], true)
+    }
+
+    /// Write `ops` as one atomic WAL record, then apply them in memory.
+    ///
+    /// Callers validate and rules-check first. With `track` set and a remote
+    /// configured, a pending-sync marker for every user document touched is
+    /// appended to the same record, so the write and its marker are durable
+    /// together or not at all.
+    fn commit_ops(&mut self, mut ops: Vec<WalOp>, track: bool) -> io::Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+
+        #[cfg(feature = "sync")]
+        if track && self.remote.is_some() {
+            let ts = sync::time::now_ms();
+            let markers: Vec<WalOp> = ops
+                .iter()
+                .filter(|op| !is_internal_key(wal_op_key(op)))
+                .map(|op| {
+                    let (path, kind) = match op {
+                        WalOp::Put { key, .. } => (key, PendingOp::Set),
+                        WalOp::Delete { key } => (key, PendingOp::Delete),
+                    };
+                    let change = PendingChange { op: kind, ts };
+                    WalOp::Put {
+                        key: outbox_key(path),
+                        value: serde_json::to_vec(&change).expect("serializable"),
+                    }
+                })
+                .collect();
+            ops.extend(markers);
+        }
+        #[cfg(not(feature = "sync"))]
+        let _ = track;
 
         // Durability first: index/memtable are only updated after the WAL
         // append succeeds.
         let strict = self.durability == Durability::Strict;
-        self.wal.append_record(
-            &WalRecord::Put {
-                key: key.clone(),
-                value: value.clone(),
-            },
-            strict,
-        )?;
+        let record = if ops.len() == 1 {
+            match &ops[0] {
+                WalOp::Put { key, value } => WalRecord::Put {
+                    key: key.clone(),
+                    value: value.clone(),
+                },
+                WalOp::Delete { key } => WalRecord::Delete { key: key.clone() },
+            }
+        } else {
+            WalRecord::Batch { ops: ops.clone() }
+        };
+        self.wal.append_record(&record, strict)?;
 
-        Self::apply_entry_to_index(&*self.index, &key, &Entry::Put(value.clone()));
-        self.memtable.put(key.clone(), value);
-        self.bump_version(&key);
-        #[cfg(feature = "sync")]
-        self.dirty_keys.insert(key);
+        let mut user_visible = false;
+        for op in ops {
+            let internal = is_internal_key(wal_op_key(&op));
+            user_visible |= !internal;
+            match op {
+                WalOp::Put { key, value } => {
+                    if internal {
+                        #[cfg(feature = "sync")]
+                        apply_outbox_entry(&mut self.outbox, &key, &Entry::Put(value.clone()));
+                    } else {
+                        Self::apply_entry_to_index(&*self.index, &key, &Entry::Put(value.clone()));
+                        self.bump_version(&key);
+                    }
+                    self.memtable.put(key, value);
+                }
+                WalOp::Delete { key } => {
+                    if internal {
+                        #[cfg(feature = "sync")]
+                        apply_outbox_entry(&mut self.outbox, &key, &Entry::Delete);
+                    } else {
+                        let _ = self.index.on_delete(&key);
+                        self.bump_version(&key);
+                    }
+                    self.memtable.delete(key);
+                }
+            }
+        }
 
-        self.notify_listeners();
-        self.maybe_auto_flush()
-    }
-
-    pub fn delete(&mut self, key: String) -> io::Result<()> {
-        validation::validate_path(&key)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        self.check_rules(&key, "delete")?;
-
-        let strict = self.durability == Durability::Strict;
-        self.wal
-            .append_record(&WalRecord::Delete { key: key.clone() }, strict)?;
-
-        let _ = self.index.on_delete(&key);
-        self.memtable.delete(key.clone());
-        self.bump_version(&key);
-
-        self.notify_listeners();
+        if user_visible {
+            self.notify_listeners();
+        }
         self.maybe_auto_flush()
     }
 
@@ -482,9 +618,44 @@ impl<S: Storage> FireLocal<S> {
         Ok(docs)
     }
 
-    pub fn listen(&mut self, q: QueryAst, callback: SnapshotCallback) -> u64 {
+    /// Every document directly inside `collection` (e.g. `"users"` or
+    /// `"users/alice/posts"`), sorted by path. Documents the caller may not
+    /// `list` under the security rules are omitted.
+    pub fn list_documents(&self, collection: &str) -> io::Result<Vec<Document>> {
+        let mut paths = self
+            .index
+            .list(collection)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        paths.sort();
+        let mut docs = Vec::with_capacity(paths.len());
+        for path in paths {
+            if self.check_rules(&path, "list").is_err() {
+                continue;
+            }
+            if let Some(doc) = self.raw_get(&path)?.and_then(|b| parse_doc(&path, &b)) {
+                docs.push(doc);
+            }
+        }
+        Ok(docs)
+    }
+
+    /// Run a structured query (several filters, ordering, limit/offset).
+    pub fn run_query(&self, q: &StructuredQuery) -> io::Result<Vec<Document>> {
+        let candidates = match q.indexed_equality() {
+            Some(ast) => self.query(&ast)?,
+            None => self.list_documents(&q.collection)?,
+        };
+        Ok(q.apply(candidates))
+    }
+
+    /// Register a callback that receives the query's full result now and
+    /// again whenever a write changes it. The callback runs synchronously
+    /// inside the write that triggered it: it must not call back into this
+    /// database (through a shared mutex that would deadlock).
+    pub fn listen(&mut self, q: impl Into<StructuredQuery>, callback: SnapshotCallback) -> u64 {
+        let q = q.into();
         let id = self.listeners.register(q.clone(), callback);
-        if let Ok(docs) = self.query(&q) {
+        if let Ok(docs) = self.run_query(&q) {
             self.listeners.notify(id, docs);
         }
         id
@@ -497,16 +668,19 @@ impl<S: Storage> FireLocal<S> {
     fn notify_listeners(&self) {
         let listener_snapshots = self.listeners.get_listener_snapshots();
         for (id, query) in listener_snapshots {
-            if let Ok(docs) = self.query(&query) {
+            if let Ok(docs) = self.run_query(&query) {
                 self.listeners.notify(id, docs);
             }
         }
     }
 
-    // Sync Operations
+    // ---------------------------------------------------------------
+    // Sync
+    // ---------------------------------------------------------------
+
     #[cfg(feature = "sync")]
-    fn sync_manager(&self) -> io::Result<&SyncManager> {
-        self.sync.as_ref().ok_or_else(|| {
+    fn remote(&self) -> io::Result<&dyn RemoteStore> {
+        self.remote.as_deref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::Unsupported,
                 "no remote store configured; call set_remote_store() before syncing",
@@ -514,91 +688,255 @@ impl<S: Storage> FireLocal<S> {
         })
     }
 
+    /// Push one document's current local state to the remote immediately,
+    /// regardless of whether it is pending.
     #[cfg(feature = "sync")]
-    pub fn sync_push(&self, key: &str) -> io::Result<()> {
-        let sync = self.sync_manager()?;
-        match self.get(key) {
-            Ok(Some(bytes)) => match parse_doc(key, &bytes) {
-                Some(doc) => sync.push(&doc).map_err(io::Error::other),
-                None => Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("Document '{}' contains invalid JSON data", key),
-                )),
-            },
-            Ok(None) => Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("Document '{}' not found", key),
-            )),
-            Err(e) => Err(e),
+    pub fn sync_push(&mut self, key: &str) -> io::Result<()> {
+        let doc = self
+            .get(key)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Document '{key}' not found"),
+                )
+            })
+            .and_then(|bytes| {
+                parse_doc(key, &bytes).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Document '{key}' is not a JSON object"),
+                    )
+                })
+            })?;
+        self.remote()?.push(&doc).map_err(io::Error::other)?;
+        if self.outbox.contains_key(key) {
+            self.commit_ops(
+                vec![WalOp::Delete {
+                    key: outbox_key(key),
+                }],
+                false,
+            )?;
         }
+        Ok(())
     }
 
-    /// Push every document written since the last successful sync to the
-    /// remote store. Returns how many documents were pushed; documents that
-    /// fail to push stay marked dirty for the next attempt. Deletions are
-    /// not propagated (the remote-store trait has no delete operation yet).
+    /// Push every pending local change (sets and deletes) to the remote, in
+    /// path order. Each change's marker is cleared only after the remote
+    /// accepted it. Stops at the first failure (typically: offline), leaving
+    /// the rest pending for the next attempt. Returns how many were pushed.
     #[cfg(feature = "sync")]
-    pub fn sync_dirty(&mut self) -> io::Result<usize> {
-        if self.dirty_keys.is_empty() {
+    pub fn sync_push_pending(&mut self) -> io::Result<usize> {
+        self.remote()?;
+        if self.outbox.is_empty() {
             return Ok(0);
         }
-        // Verify a remote is configured before draining the dirty set.
-        self.sync_manager()?;
 
-        let keys: Vec<String> = self.dirty_keys.drain().collect();
+        let pending: Vec<(String, PendingChange)> =
+            self.outbox.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let mut cleared = Vec::new();
         let mut pushed = 0usize;
-        let mut failed = Vec::new();
 
-        for key in keys {
+        for (path, change) in pending {
             // System-level replication: read without a rules check.
-            let doc = match self.raw_get(&key) {
-                Ok(Some(bytes)) => parse_doc(&key, &bytes),
-                Ok(None) => continue, // deleted since it was marked dirty
-                Err(e) => {
-                    log::warn!("sync_dirty: failed to read '{key}': {e}");
-                    failed.push(key);
-                    continue;
-                }
+            let current = self.raw_get(&path)?;
+            let result = match (change.op, current) {
+                (PendingOp::Set, Some(bytes)) => match parse_doc(&path, &bytes) {
+                    Some(doc) => self.remote()?.push(&doc),
+                    None => {
+                        log::warn!("not syncing '{path}': only JSON objects can be synced");
+                        cleared.push(WalOp::Delete {
+                            key: outbox_key(&path),
+                        });
+                        continue;
+                    }
+                },
+                // Deleted locally after being set (or a pending delete).
+                (_, None) | (PendingOp::Delete, Some(_)) => self.remote()?.delete(&path),
             };
-            let Some(doc) = doc else { continue };
-
-            match self.sync_manager()?.push(&doc) {
-                Ok(()) => pushed += 1,
+            match result {
+                Ok(()) => {
+                    pushed += 1;
+                    cleared.push(WalOp::Delete {
+                        key: outbox_key(&path),
+                    });
+                }
                 Err(e) => {
-                    log::warn!("sync_dirty: failed to push '{key}': {e}");
-                    failed.push(key);
+                    log::warn!("sync push of '{path}' failed, will retry: {e}");
+                    break;
                 }
             }
         }
 
-        self.dirty_keys.extend(failed);
+        self.commit_ops(cleared, false)?;
         Ok(pushed)
     }
 
-    /// Number of documents waiting to be pushed by `sync_dirty`.
+    /// Deprecated name for [`Self::sync_push_pending`].
+    #[cfg(feature = "sync")]
+    pub fn sync_dirty(&mut self) -> io::Result<usize> {
+        self.sync_push_pending()
+    }
+
+    /// Number of local changes waiting to be pushed.
+    #[cfg(feature = "sync")]
+    pub fn pending_count(&self) -> usize {
+        self.outbox.len()
+    }
+
+    /// Deprecated name for [`Self::pending_count`].
     #[cfg(feature = "sync")]
     pub fn dirty_count(&self) -> usize {
-        self.dirty_keys.len()
+        self.pending_count()
+    }
+
+    /// The pending local changes, by document path.
+    #[cfg(feature = "sync")]
+    pub fn pending_changes(&self) -> Vec<(String, PendingChange)> {
+        self.outbox.iter().map(|(k, v)| (k.clone(), *v)).collect()
+    }
+
+    /// Mark every existing document in `collection` as pending, so the next
+    /// push uploads it. Use once after enabling sync on a database that
+    /// already holds data — otherwise a collection pull treats those
+    /// never-synced documents as deleted remotely. Returns how many were
+    /// marked.
+    #[cfg(feature = "sync")]
+    pub fn mark_collection_pending(&mut self, collection: &str) -> io::Result<usize> {
+        self.remote()?;
+        let ts = sync::time::now_ms();
+        let paths = self
+            .index
+            .list(collection)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let ops: Vec<WalOp> = paths
+            .iter()
+            .filter(|p| !self.outbox.contains_key(*p))
+            .map(|p| WalOp::Put {
+                key: outbox_key(p),
+                value: serde_json::to_vec(&PendingChange {
+                    op: PendingOp::Set,
+                    ts,
+                })
+                .expect("serializable"),
+            })
+            .collect();
+        let n = ops.len();
+        self.commit_ops(ops, false)?;
+        Ok(n)
+    }
+
+    /// Pull one document from the remote and reconcile it locally: remote
+    /// state is applied without being marked pending, a document missing
+    /// remotely is deleted locally, and a pending local change is resolved
+    /// by the configured [`ConflictResolution`].
+    #[cfg(feature = "sync")]
+    pub fn sync_pull(&mut self, key: &str) -> io::Result<PullStats> {
+        let remote = self.remote()?.pull(key).map_err(io::Error::other)?;
+        let mut stats = PullStats::default();
+        self.reconcile(key, remote.as_ref(), &mut stats)?;
+        Ok(stats)
+    }
+
+    /// Pull a whole collection: create/update every remote document locally
+    /// and delete local documents the remote no longer has (unless they hold
+    /// a pending local change that wins).
+    #[cfg(feature = "sync")]
+    pub fn sync_pull_collection(&mut self, collection: &str) -> io::Result<PullStats> {
+        let remote_docs = self.remote()?.list(collection).map_err(io::Error::other)?;
+        let mut stats = PullStats::default();
+        let mut seen = std::collections::HashSet::new();
+        for remote in &remote_docs {
+            seen.insert(remote.doc.path.clone());
+            self.reconcile(&remote.doc.path.clone(), Some(remote), &mut stats)?;
+        }
+
+        let mut local: Vec<String> = self
+            .index
+            .list(collection)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let prefix = format!("{collection}/");
+        local.extend(
+            self.outbox
+                .keys()
+                .filter(|p| p.strip_prefix(&prefix).is_some_and(|r| !r.contains('/')))
+                .cloned(),
+        );
+        local.sort();
+        local.dedup();
+        for path in local {
+            if !seen.contains(&path) {
+                self.reconcile(&path, None, &mut stats)?;
+            }
+        }
+        Ok(stats)
+    }
+
+    /// One full sync pass: push pending changes, then pull each collection.
+    #[cfg(feature = "sync")]
+    pub fn sync_collections(&mut self, collections: &[&str]) -> io::Result<SyncReport> {
+        let pushed = self.sync_push_pending()?;
+        let mut pulled = PullStats::default();
+        for c in collections {
+            let s = self.sync_pull_collection(c)?;
+            pulled.updated += s.updated;
+            pulled.deleted += s.deleted;
+            pulled.kept_local += s.kept_local;
+        }
+        Ok(SyncReport { pushed, pulled })
     }
 
     #[cfg(feature = "sync")]
-    pub fn sync_pull(&mut self, key: &str) -> io::Result<()> {
-        let doc = self
-            .sync_manager()?
-            .pull(key)
-            .map_err(io::Error::other)?
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("Remote document '{}' not found during sync pull", key),
-                )
-            })?;
+    fn reconcile(
+        &mut self,
+        path: &str,
+        remote: Option<&RemoteDocument>,
+        stats: &mut PullStats,
+    ) -> io::Result<()> {
+        if validation::validate_path(path).is_err() {
+            log::warn!("skipping remote document with unsupported path '{path}'");
+            return Ok(());
+        }
+        let pending = self.outbox.get(path).copied();
+        if let Some(change) = pending {
+            if !self.conflict_resolution.remote_wins(&change, remote) {
+                stats.kept_local += 1;
+                return Ok(());
+            }
+        }
 
-        let bytes = doc
-            .to_json()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-            .into_bytes();
-        self.put(doc.path, bytes)
+        let mut ops = Vec::new();
+        let current = self.raw_get(path)?;
+        match remote {
+            Some(r) => {
+                let unchanged = current
+                    .as_deref()
+                    .and_then(|b| parse_doc(path, b))
+                    .is_some_and(|d| d.fields == r.doc.fields);
+                if !unchanged {
+                    let bytes = serde_json::to_vec(&r.doc.fields)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    ops.push(WalOp::Put {
+                        key: path.to_string(),
+                        value: bytes,
+                    });
+                    stats.updated += 1;
+                }
+            }
+            None => {
+                if current.is_some() {
+                    ops.push(WalOp::Delete {
+                        key: path.to_string(),
+                    });
+                    stats.deleted += 1;
+                }
+            }
+        }
+        if pending.is_some() {
+            ops.push(WalOp::Delete {
+                key: outbox_key(path),
+            });
+        }
+        self.commit_ops(ops, false)
     }
 
     /// Flush the memtable to a new SST file, then truncate the WAL and clear
@@ -717,29 +1055,7 @@ impl<S: Storage> FireLocal<S> {
 
         // One WAL record for the whole batch: atomic on replay.
         let wal_ops: Vec<WalOp> = ops.iter().map(|op| op.to_wal_op()).collect();
-        let strict = self.durability == Durability::Strict;
-        self.wal
-            .append_record(&WalRecord::Batch { ops: wal_ops }, strict)?;
-
-        for op in ops {
-            match op {
-                BatchOperation::Set { path, data } | BatchOperation::Update { path, data } => {
-                    Self::apply_entry_to_index(&*self.index, path, &Entry::Put(data.clone()));
-                    self.memtable.put(path.clone(), data.clone());
-                    self.bump_version(path);
-                    #[cfg(feature = "sync")]
-                    self.dirty_keys.insert(path.clone());
-                }
-                BatchOperation::Delete { path } => {
-                    let _ = self.index.on_delete(path);
-                    self.memtable.delete(path.clone());
-                    self.bump_version(path);
-                }
-            }
-        }
-
-        self.notify_listeners();
-        self.maybe_auto_flush()
+        self.commit_ops(wal_ops, true)
     }
 
     /// Run a read-write transaction with optimistic concurrency control.

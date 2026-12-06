@@ -1,5 +1,5 @@
 //! Tests for the production-hardening features: indexed SST lookups,
-//! durability modes, and dirty-document sync tracking.
+//! and durability modes. Sync is covered in `sync_test.rs`.
 
 use firelocal_core::{Durability, FireLocal};
 use std::fs;
@@ -115,51 +115,4 @@ fn relaxed_durability_flush_is_still_durable() {
     assert_eq!(stats.wal_bytes, 0);
     assert_eq!(stats.sst_files, 1);
     assert_eq!(db.get("k/1").unwrap(), Some(br#"{"v":1}"#.to_vec()));
-}
-
-/// Dirty tracking feeds sync_dirty: writes mark documents, pushes clear
-/// them, failures keep them marked.
-#[cfg(feature = "sync")]
-#[test]
-fn sync_dirty_pushes_and_clears() {
-    use firelocal_core::model::Document;
-    use firelocal_core::sync::RemoteStore;
-    use std::sync::{Arc, Mutex};
-
-    struct Recording(Arc<Mutex<Vec<String>>>);
-    impl RemoteStore for Recording {
-        fn push(&self, doc: &Document) -> Result<(), String> {
-            self.0.lock().unwrap().push(doc.path.clone());
-            Ok(())
-        }
-        fn pull(&self, _: &str) -> Result<Option<Document>, String> {
-            Ok(None)
-        }
-    }
-
-    let dir = TestDir::new("feat_sync_dirty");
-    let pushed = Arc::new(Mutex::new(Vec::new()));
-
-    let mut db = FireLocal::new(dir.path()).unwrap();
-
-    // Without a remote configured, sync_dirty must fail loudly, not silently.
-    db.put("users/a".to_string(), br#"{"v":1}"#.to_vec())
-        .unwrap();
-    assert_eq!(db.dirty_count(), 1);
-    assert!(db.sync_dirty().is_err());
-
-    db.set_remote_store(Box::new(Recording(pushed.clone())));
-    db.put("users/b".to_string(), br#"{"v":2}"#.to_vec())
-        .unwrap();
-
-    let n = db.sync_dirty().unwrap();
-    assert_eq!(n, 2);
-    assert_eq!(db.dirty_count(), 0);
-
-    let mut got = pushed.lock().unwrap().clone();
-    got.sort();
-    assert_eq!(got, ["users/a", "users/b"]);
-
-    // No new writes: nothing to push.
-    assert_eq!(db.sync_dirty().unwrap(), 0);
 }

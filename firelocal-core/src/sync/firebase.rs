@@ -1,34 +1,128 @@
+//! [`RemoteStore`] backed by the Cloud Firestore REST API (v1).
+//!
+//! Works against production Firestore (with an OAuth2 / Firebase ID token)
+//! and against the Firestore emulator (set `FIRESTORE_EMULATOR_HOST`).
+
 use crate::model::Document;
-use crate::sync::RemoteStore;
-use reqwest::blocking::Client;
+use crate::sync::time::parse_rfc3339_ms;
+use crate::sync::{RemoteDocument, RemoteStore};
+use reqwest::blocking::{Client, RequestBuilder, Response};
 use serde_json::Value;
 use std::env;
 
+/// Page size used when listing a collection.
+const LIST_PAGE_SIZE: usize = 300;
+
 pub struct FirebaseClient {
     client: Client,
-    project_id: String,
+    base_url: String,
+    /// `projects/{p}/databases/{d}/documents`: prefix of every document name.
+    name_prefix: String,
     auth_token: Option<String>,
 }
 
 impl FirebaseClient {
+    /// Configure from the environment (a `.env` file is honoured):
+    ///
+    /// - `FIREBASE_PROJECT_ID` (required for real use; defaults to
+    ///   `demo-project`, which the emulator accepts)
+    /// - `FIREBASE_DATABASE_ID` (default `(default)`)
+    /// - `FIREBASE_AUTH_TOKEN`: bearer token sent with every request
+    /// - `FIRESTORE_EMULATOR_HOST`: e.g. `127.0.0.1:8080`; when set, requests
+    ///   go to the emulator over plain HTTP.
     pub fn new() -> Self {
         dotenv::dotenv().ok();
-
         let project_id =
-            env::var("FIREBASE_PROJECT_ID").unwrap_or_else(|_| "test-project".to_string());
+            env::var("FIREBASE_PROJECT_ID").unwrap_or_else(|_| "demo-project".to_string());
+        let database_id =
+            env::var("FIREBASE_DATABASE_ID").unwrap_or_else(|_| "(default)".to_string());
+        let mut client = Self::with_project(&project_id, &database_id);
+        client.auth_token = env::var("FIREBASE_AUTH_TOKEN").ok();
+        if let Ok(host) = env::var("FIRESTORE_EMULATOR_HOST") {
+            client = client.with_emulator(&host);
+        }
+        client
+    }
 
+    /// Configure explicitly for a project and database
+    /// (`"(default)"` for the default database).
+    pub fn with_project(project_id: &str, database_id: &str) -> Self {
+        let name_prefix = format!("projects/{project_id}/databases/{database_id}/documents");
         Self {
-            client: Client::new(),
-            project_id,
-            auth_token: env::var("FIREBASE_AUTH_TOKEN").ok(),
+            client: Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .unwrap_or_default(),
+            base_url: format!("https://firestore.googleapis.com/v1/{name_prefix}"),
+            name_prefix,
+            auth_token: None,
         }
     }
 
-    fn base_url(&self) -> String {
-        format!(
-            "https://firestore.googleapis.com/v1/projects/{}/databases/(default)/documents",
-            self.project_id
-        )
+    /// Send requests to a Firestore emulator at `host` (`"127.0.0.1:8080"`).
+    pub fn with_emulator(mut self, host: &str) -> Self {
+        self.base_url = format!("http://{host}/v1/{}", self.name_prefix);
+        if self.auth_token.is_none() {
+            // The emulator treats the `owner` token as an admin, bypassing
+            // security rules — the right default for a sync backend.
+            self.auth_token = Some("owner".to_string());
+        }
+        self
+    }
+
+    /// Set the bearer token (an OAuth2 access token, or a Firebase ID token
+    /// for rules-checked user access). Tokens expire; refresh by calling
+    /// this again.
+    pub fn with_auth_token(mut self, token: impl Into<String>) -> Self {
+        self.auth_token = Some(token.into());
+        self
+    }
+
+    pub fn set_auth_token(&mut self, token: Option<String>) {
+        self.auth_token = token;
+    }
+
+    fn authed(&self, req: RequestBuilder) -> RequestBuilder {
+        match &self.auth_token {
+            Some(token) => req.header("Authorization", format!("Bearer {token}")),
+            None => req,
+        }
+    }
+
+    fn check(resp: Response) -> Result<Response, String> {
+        if resp.status().is_success() {
+            return Ok(resp);
+        }
+        let status = resp.status();
+        let body = resp.text().unwrap_or_default();
+        let snippet: String = body.chars().take(300).collect();
+        Err(format!("Firestore error {status}: {snippet}"))
+    }
+
+    /// Turn a REST `Document` resource into a [`RemoteDocument`].
+    fn parse_document(&self, json: &Value) -> Option<RemoteDocument> {
+        let name = json.get("name")?.as_str()?;
+        let path = name
+            .strip_prefix(&self.name_prefix)?
+            .trim_start_matches('/')
+            .to_string();
+        let fields = json
+            .get("fields")
+            .and_then(|f| f.as_object())
+            .map(map_from_firestore_json)
+            .unwrap_or_default();
+        let update_time_ms = json
+            .get("updateTime")
+            .and_then(|t| t.as_str())
+            .and_then(parse_rfc3339_ms);
+        Some(RemoteDocument {
+            doc: Document {
+                path,
+                fields,
+                version: 0,
+            },
+            update_time_ms,
+        })
     }
 }
 
@@ -40,54 +134,69 @@ impl Default for FirebaseClient {
 
 impl RemoteStore for FirebaseClient {
     fn push(&self, doc: &Document) -> Result<(), String> {
-        let url = format!("{}/{}", self.base_url(), doc.path);
-
-        let firestore_fields = map_to_firestore_json(&doc.fields);
-        let body = serde_json::json!({
-            "fields": firestore_fields
-        });
-
-        let mut req = self.client.patch(&url).json(&body);
-        if let Some(token) = &self.auth_token {
-            req = req.header("Authorization", format!("Bearer {}", token));
-        }
-
-        let resp = req.send().map_err(|e| e.to_string())?;
-
-        if resp.status().is_success() {
-            Ok(())
-        } else {
-            Err(format!("Remote error: {}", resp.status()))
-        }
+        // PATCH without an update mask replaces the whole document
+        // (creating it if needed) — i.e. `set()` semantics.
+        let url = format!("{}/{}", self.base_url, doc.path);
+        let body = serde_json::json!({ "fields": map_to_firestore_json(&doc.fields) });
+        let resp = self
+            .authed(self.client.patch(&url).json(&body))
+            .send()
+            .map_err(|e| e.to_string())?;
+        Self::check(resp).map(|_| ())
     }
 
-    fn pull(&self, path: &str) -> Result<Option<Document>, String> {
-        let url = format!("{}/{}", self.base_url(), path);
-        let mut req = self.client.get(&url);
-        if let Some(token) = &self.auth_token {
-            req = req.header("Authorization", format!("Bearer {}", token));
+    fn delete(&self, path: &str) -> Result<(), String> {
+        let url = format!("{}/{}", self.base_url, path);
+        let resp = self
+            .authed(self.client.delete(&url))
+            .send()
+            .map_err(|e| e.to_string())?;
+        // Firestore returns 200 for deleting a missing document; tolerate a
+        // 404 from proxies/emulators too.
+        if resp.status() == 404 {
+            return Ok(());
         }
+        Self::check(resp).map(|_| ())
+    }
 
-        let resp = req.send().map_err(|e| e.to_string())?;
+    fn pull(&self, path: &str) -> Result<Option<RemoteDocument>, String> {
+        let url = format!("{}/{}", self.base_url, path);
+        let resp = self
+            .authed(self.client.get(&url))
+            .send()
+            .map_err(|e| e.to_string())?;
         if resp.status() == 404 {
             return Ok(None);
         }
-        if !resp.status().is_success() {
-            return Err(format!("Remote error: {}", resp.status()));
+        let json: Value = Self::check(resp)?.json().map_err(|e| e.to_string())?;
+        self.parse_document(&json)
+            .map(Some)
+            .ok_or_else(|| format!("unexpected Firestore response for '{path}'"))
+    }
+
+    fn list(&self, collection: &str) -> Result<Vec<RemoteDocument>, String> {
+        let url = format!("{}/{}", self.base_url, collection);
+        let mut out = Vec::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let mut query = vec![("pageSize", LIST_PAGE_SIZE.to_string())];
+            if let Some(token) = &page_token {
+                query.push(("pageToken", token.clone()));
+            }
+            let resp = self
+                .authed(self.client.get(&url).query(&query))
+                .send()
+                .map_err(|e| e.to_string())?;
+            let json: Value = Self::check(resp)?.json().map_err(|e| e.to_string())?;
+            if let Some(docs) = json.get("documents").and_then(|d| d.as_array()) {
+                out.extend(docs.iter().filter_map(|d| self.parse_document(d)));
+            }
+            match json.get("nextPageToken").and_then(|t| t.as_str()) {
+                Some(token) if !token.is_empty() => page_token = Some(token.to_string()),
+                _ => break,
+            }
         }
-
-        let json: Value = resp.json().map_err(|e| e.to_string())?;
-
-        if let Some(fields_map) = json.get("fields").and_then(|f| f.as_object()) {
-            let simple_fields = map_from_firestore_json(fields_map);
-            return Ok(Some(Document {
-                path: path.to_string(),
-                fields: simple_fields,
-                version: 0,
-            }));
-        }
-
-        Ok(None)
+        Ok(out)
     }
 }
 
