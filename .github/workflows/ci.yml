@@ -45,6 +45,9 @@ jobs:
       - name: Clippy (Linting)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+      - name: Clippy without sync (the WASM configuration)
+        run: cargo clippy -p firelocal-core --no-default-features --all-targets -- -D warnings
+
       - name: Build Core
         run: cargo build -p firelocal-core --release --verbose
 
