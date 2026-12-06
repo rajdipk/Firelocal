@@ -503,6 +503,7 @@ impl<S: Storage> FireLocal<S> {
     /// configured, a pending-sync marker for every user document touched is
     /// appended to the same record, so the write and its marker are durable
     /// together or not at all.
+    #[cfg_attr(not(feature = "sync"), allow(unused_mut))]
     fn commit_ops(&mut self, mut ops: Vec<WalOp>, track: bool) -> io::Result<()> {
         if ops.is_empty() {
             return Ok(());

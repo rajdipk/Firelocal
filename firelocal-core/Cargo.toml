@@ -49,3 +49,7 @@ harness = false
 
 [package.metadata.docs.rs]
 all-features = true
+
+[[example]]
+name = "sync_demo"
+required-features = ["sync"]

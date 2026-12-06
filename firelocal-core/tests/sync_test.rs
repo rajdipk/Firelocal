@@ -1,3 +1,4 @@
+#![cfg(feature = "sync")]
 //! Sync: persistent outbox, delete propagation, collection pull, conflicts.
 
 use firelocal_core::model::Document;
