@@ -7,6 +7,8 @@
 
 // pyo3 0.22 macros reference a `gil-refs` cfg the compiler does not know.
 #![allow(unexpected_cfgs)]
+// pyo3 0.22 #[pymethods] expansion trips this lint on every PyResult method.
+#![allow(clippy::useless_conversion)]
 
 use firelocal_core::model::Document;
 use firelocal_core::query::StructuredQuery;
