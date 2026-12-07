@@ -55,7 +55,7 @@ fn main() -> std::io::Result<()> {
 ```bash
 cargo add firelocal-core        # Rust
 npm install firelocal           # Node.js 18+
-pip install firelocal           # Python 3.9+
+pip install firelocal           # Python 3.10+
 cargo install firelocal-cli     # CLI + web console
 ```
 

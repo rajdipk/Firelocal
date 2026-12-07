@@ -29,7 +29,7 @@ The official Firebase SDKs only cache data offline on web, iOS, Android and Flut
 ```bash
 cargo add firelocal-core      # Rust
 npm install firelocal         # Node.js 18+ (prebuilt for Linux, macOS, Windows)
-pip install firelocal         # Python 3.9+ (prebuilt wheels)
+pip install firelocal         # Python 3.10+ (prebuilt wheels)
 cargo install firelocal-cli   # the `firelocal` CLI + web console
 ```
 
@@ -185,7 +185,7 @@ let _worker = db.start_background_sync(Duration::from_secs(30), &["users", "todo
 |---|---|---|---|
 | Rust: `firelocal-core` | Beta | ✅ | Reference implementation; `api::Database` is the high-level handle |
 | Node.js: `firelocal` | Beta | ✅ | Prebuilt for linux-x64/arm64 (glibc), macOS x64/arm64, Windows x64 |
-| Python: `firelocal` | Beta | ✅ | abi3 wheels for CPython 3.9+ (manylinux x64/arm64, musllinux x64, macOS, Windows) |
+| Python: `firelocal` | Beta | ✅ | abi3 wheels for CPython 3.10+ (manylinux x64/arm64, musllinux x64, macOS, Windows) |
 | CLI: `firelocal-cli` | Beta | — | `put`/`get`/`shell`/`flush`/`compact`/`stats`/`console` |
 | WASM, Dart, C#/.NET | Experimental | ❌ | Key/value API over the C FFI or WASM; build from source; not published |
 

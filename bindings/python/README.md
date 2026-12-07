@@ -6,7 +6,7 @@ A local-first document database for Python, with a Firestore-style API and optio
 pip install firelocal
 ```
 
-Wheels are built for CPython 3.9+ on Linux (manylinux x86_64/aarch64, musllinux x86_64), macOS (x86_64, arm64) and Windows (x64). The engine is Rust, and it releases the GIL while working.
+Wheels are built for CPython 3.10+ on Linux (manylinux x86_64/aarch64, musllinux x86_64), macOS (x86_64, arm64) and Windows (x64). The engine is Rust, and it releases the GIL while working.
 
 ## Usage
 
