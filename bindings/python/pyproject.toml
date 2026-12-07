@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1.5,<2"]
+requires = ["maturin>=1.9,<2"]
 build-backend = "maturin"
 
 [project]
@@ -7,13 +7,13 @@ name = "firelocal"
 version = "0.1.0"
 description = "Offline-first embedded document database with a Firestore-style API and optional Firestore sync"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
 authors = [{name = "FireLocal Team"}]
 requires-python = ">=3.9"
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Rust",
     "Topic :: Database :: Database Engines/Servers",
@@ -28,7 +28,7 @@ Repository = "https://github.com/rajdipk/Firelocal.git"
 Issues = "https://github.com/rajdipk/Firelocal/issues"
 
 [project.optional-dependencies]
-dev = ["pytest>=7.0.0", "maturin>=1.5,<2"]
+dev = ["pytest>=7.0.0", "maturin>=1.9,<2"]
 
 [tool.maturin]
 module-name = "firelocal._native"

@@ -4,7 +4,7 @@
   <p><strong>A local-first document database with a Firestore-style API — and optional sync to Cloud Firestore.</strong></p>
   <p>
     <a href="https://github.com/rajdipk/Firelocal/actions/workflows/ci.yml"><img src="https://github.com/rajdipk/Firelocal/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-    <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
+    <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0"></a>
   </p>
 </div>
 
@@ -216,4 +216,11 @@ The full guide covers internals, rules syntax and operations: [DOCUMENTATION.md]
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Licensed under either of
+
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in FireLocal by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

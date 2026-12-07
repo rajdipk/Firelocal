@@ -24,7 +24,7 @@
     "napi"
   ],
   "author": "FireLocal Team",
-  "license": "MIT",
+  "license": "MIT OR Apache-2.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/rajdipk/Firelocal.git",
@@ -51,7 +51,9 @@
     "firestore.js",
     "firestore.d.ts",
     "index.js",
-    "index.d.ts"
+    "index.d.ts",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
   ],
   "engines": {
     "node": ">=18"

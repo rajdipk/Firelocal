@@ -125,6 +125,7 @@ jobs:
         run: |
           npm ci
           npx napi artifacts   # move each .node into npm/<platform>/
+          for d in npm/*/; do cp ../../LICENSE-MIT ../../LICENSE-APACHE "$d"; done
           ls -R npm
           # prepublishOnly (napi prepublish) publishes npm/<platform>
           # packages and adds them as optionalDependencies.
@@ -237,7 +238,7 @@ jobs:
         run: |
           name="firelocal-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir "$name"
-          cp README.md LICENSE "$name/"
+          cp README.md LICENSE-MIT LICENSE-APACHE "$name/"
           if [[ "${{ runner.os }}" == "Windows" ]]; then
             cp "target/${{ matrix.target }}/release/firelocal.exe" "$name/"
             7z a "$name.zip" "$name" > /dev/null

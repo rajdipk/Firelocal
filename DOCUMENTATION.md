@@ -431,5 +431,5 @@ Removed. Those modules were unwired placeholder code and were deleted rather tha
 
 ---
 
-**License:** MIT — see [LICENSE](LICENSE).
+**License:** MIT OR Apache-2.0, at your option. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).
 For issues and discussions: <https://github.com/rajdipk/Firelocal>

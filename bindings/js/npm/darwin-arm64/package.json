@@ -9,7 +9,9 @@
   ],
   "main": "firelocal.darwin-arm64.node",
   "files": [
-    "firelocal.darwin-arm64.node"
+    "firelocal.darwin-arm64.node",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
   ],
   "description": "Offline-first embedded document database with a Firestore-style API and optional Firestore sync",
   "keywords": [
@@ -25,7 +27,7 @@
   ],
   "author": "FireLocal Team",
   "homepage": "https://github.com/rajdipk/Firelocal#readme",
-  "license": "MIT",
+  "license": "MIT OR Apache-2.0",
   "engines": {
     "node": ">=18"
   },

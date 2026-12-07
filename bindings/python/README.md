@@ -55,4 +55,4 @@ See the [main README](https://github.com/rajdipk/Firelocal#readme) for how sync 
 
 ## License
 
-MIT
+Licensed under either of [MIT](https://github.com/rajdipk/Firelocal/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/rajdipk/Firelocal/blob/main/LICENSE-APACHE), at your option.

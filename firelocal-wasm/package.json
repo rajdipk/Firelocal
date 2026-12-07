@@ -24,7 +24,7 @@
         "wasm"
     ],
     "author": "FireLocal Team",
-    "license": "MIT",
+    "license": "MIT OR Apache-2.0",
     "repository": {
         "type": "git",
         "url": "https://github.com/rajdipk/Firelocal"
