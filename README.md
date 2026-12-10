@@ -210,7 +210,7 @@ cd bindings/js && npm ci && npm run build && npm test        # Node
 pip install ./bindings/python pytest && pytest bindings/python/tests   # Python
 ```
 
-**Releasing:** run `python3 scripts/set-version.py X.Y.Z`, commit, then tag `vX.Y.Z` and push the tag. [`release.yml`](.github/workflows/release.yml) publishes to crates.io, npm and PyPI (each needs its token secret) and attaches CLI binaries and wheels to a GitHub release.
+**Releasing:** run `python3 scripts/set-version.py X.Y.Z`, commit, then tag `vX.Y.Z` and push the tag. [`release.yml`](.github/workflows/release.yml) publishes to crates.io, npm and PyPI (each needs its token secret) and attaches CLI binaries and wheels to a GitHub release. To rehearse without publishing, run the Release workflow by hand from the Actions tab: it builds everything, and the publish steps only run for a tag. GitHub's macOS runners are sometimes too busy to pick a job up; if a macOS job is cancelled with "not acquired by Runner", use **Re-run failed jobs** on that run and the skipped publish steps run after it.
 
 The full guide covers internals, rules syntax and operations: [DOCUMENTATION.md](DOCUMENTATION.md).
 
