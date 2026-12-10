@@ -1,398 +1,59 @@
-# FireLocal for Node.js
+# firelocal
 
-Node.js/JavaScript bindings for FireLocal - an offline-first database with Firestore API compatibility.
-
-## Installation
+A local-first document database for Node.js, with a Firestore-style API and optional sync to Cloud Firestore. Data lives in a folder on disk. Everything works offline, with no account and no server.
 
 ```bash
-npm install @firelocal/node
+npm install firelocal
 ```
 
-## Quick Start
+Prebuilt binaries ship for Linux (x64, arm64, glibc), macOS (x64, arm64) and Windows (x64). Node 18+.
 
-```javascript
-const { FireLocal } = require('@firelocal/node');
+## Usage
 
-// Create database
-const db = new FireLocal('./data');
+```js
+const { Database, FieldValue } = require('firelocal');
 
-// Load security rules
-db.loadRules('service cloud.firestore { match /databases/{database}/documents { match /{document=**} { allow read, write: if true; } } }');
+const db = new Database('./data');
+const todos = db.collection('todos');
 
-// Write documents
-db.put('users/alice', JSON.stringify({ name: 'Alice', age: 30 }));
+const ref = todos.add({ title: 'Buy rice', done: false, createdAt: Date.now() });
+ref.update({ done: true });
+todos.doc('pinned').set({ title: 'Call home', done: false, createdAt: 0 });
 
-// Read documents
-const user = JSON.parse(db.get('users/alice'));
-console.log(user);
+const open = todos.where('done', '==', false).orderBy('createdAt').get();
+open.forEach((doc) => console.log(doc.id, doc.data()));
 
-// Delete documents
-db.delete('users/alice');
-
-// Batch operations
-const batch = db.batch();
-batch.set('users/bob', JSON.stringify({ name: 'Bob' }));
-batch.set('users/charlie', JSON.stringify({ name: 'Charlie' }));
-batch.delete('users/old');
-batch.commit();
-
-// Compaction
-const stats = db.compact();
-console.log(`Saved ${(stats.size_before - stats.size_after) / stats.size_before * 100}% space`);
-
-// Cleanup
-db.close();
+const unsubscribe = todos.onSnapshot((snap) => console.log(snap.size, 'todos'));
 ```
 
-## TypeScript Support
+- **References:** `db.collection(path)`, `db.doc(path)`, `collection.doc(id?)`, `doc.collection(id)`, `doc.parent`.
+- **Writes:** `set(data)`, `update(partial)` (merge; throws if missing), `delete()`, `collection.add(data)`. All are synchronous local writes.
+- **FieldValue:** `increment(n)`, `arrayUnion(...v)`, `arrayRemove(...v)`, `serverTimestamp()`, `delete()`.
+- **Queries:** `where(field, op, value)` with `== != < <= > >= in not-in array-contains array-contains-any`, `orderBy(field, 'asc'|'desc')`, `limit(n)`, `offset(n)`, `get()` → `QuerySnapshot` (`docs`, `size`, `empty`, `forEach`). Dotted field paths reach nested fields.
+- **Listeners:** `query.onSnapshot(cb)` and `doc.onSnapshot(cb)` return an unsubscribe function. Callbacks run on the event loop after the write, only when the result changed. As with the Firestore SDK, an active listener keeps the process alive until you unsubscribe or call `close()`.
+- **Batches:** `db.batch().set(ref, data).delete(ref).commit()` (atomic).
+- **Maintenance:** `flush()`, `compact()`, `close()`, `loadRules(rules)`.
+- **Low level:** `require('firelocal').native.FireLocal` gives raw string `put`/`get`/`delete`.
 
-```typescript
-import { FireLocal, WriteBatch, CompactionStats } from '@firelocal/node';
+## Sync with Firestore
 
-const db = new FireLocal('./data');
-const user = JSON.parse(db.get('users/alice') || '{}');
+```js
+db.enableSync({
+  projectId: 'my-project',
+  authToken: process.env.FIREBASE_TOKEN,   // OAuth2 access token or Firebase ID token
+  // emulatorHost: '127.0.0.1:8080',        // use the Firestore emulator instead
+  // conflictResolution: 'last-write-wins' | 'client-wins' | 'server-wins'
+});
+
+const stop = db.startSync({ collections: ['todos'], intervalMs: 30000, onError: console.warn });
+const report = await db.syncNow(['todos']);  // { pushed, updated, deleted, keptLocal }
+console.log(db.pendingCount);                // changes waiting to be pushed
 ```
 
-## API Reference
+Every write made while sync is enabled is queued durably, deletes included, so it survives crashes and restarts. Network I/O runs off the main thread.
 
-### FireLocal
-
-#### Constructor
-
-```javascript
-new FireLocal(path: string)
-```
-
-Create a new database instance.
-
-**Parameters:**
-- `path` - Path to the database directory
-
-**Example:**
-```javascript
-const db = new FireLocal('./my_database');
-```
-
-#### loadRules(rules: string): void
-
-Load Firestore-compatible security rules.
-
-**Parameters:**
-- `rules` - Firestore security rules string
-
-**Example:**
-```javascript
-db.loadRules(`
-  service cloud.firestore {
-    match /databases/{database}/documents {
-      match /users/{userId} {
-        allow read, write: if request.auth.uid == userId;
-      }
-    }
-  }
-`);
-```
-
-#### put(key: string, value: string): void
-
-Write a document.
-
-**Parameters:**
-- `key` - Document path (e.g., "users/alice")
-- `value` - Document data as JSON string
-
-**Example:**
-```javascript
-db.put('users/alice', JSON.stringify({
-  name: 'Alice',
-  age: 30,
-  email: 'alice@example.com'
-}));
-```
-
-#### get(key: string): string | null
-
-Read a document.
-
-**Parameters:**
-- `key` - Document path
-
-**Returns:**
-- Document data as JSON string, or null if not found
-
-**Example:**
-```javascript
-const data = db.get('users/alice');
-if (data) {
-  const user = JSON.parse(data);
-  console.log(user.name);
-}
-```
-
-#### delete(key: string): void
-
-Delete a document.
-
-**Parameters:**
-- `key` - Document path
-
-**Example:**
-```javascript
-db.delete('users/alice');
-```
-
-#### batch(): WriteBatch
-
-Create a new write batch for atomic operations.
-
-**Returns:**
-- WriteBatch instance
-
-**Example:**
-```javascript
-const batch = db.batch();
-batch.set('users/alice', JSON.stringify({ name: 'Alice' }));
-batch.set('users/bob', JSON.stringify({ name: 'Bob' }));
-batch.commit();
-```
-
-#### compact(): CompactionStats
-
-Run compaction to merge SST files and remove tombstones.
-
-**Returns:**
-- CompactionStats object with metrics
-
-**Example:**
-```javascript
-const stats = db.compact();
-console.log(`Files before: ${stats.files_before}`);
-console.log(`Files after: ${stats.files_after}`);
-console.log(`Space saved: ${stats.size_before - stats.size_after} bytes`);
-```
-
-#### flush(): void
-
-Flush memtable to SST file.
-
-**Example:**
-```javascript
-db.flush();
-```
-
-#### close(): void
-
-Close the database.
-
-**Example:**
-```javascript
-db.close();
-```
-
-### WriteBatch
-
-#### set(path: string, data: string): WriteBatch
-
-Add a set operation to the batch.
-
-**Parameters:**
-- `path` - Document path
-- `data` - Document data as JSON string
-
-**Returns:**
-- This WriteBatch instance (for chaining)
-
-#### update(path: string, data: string): WriteBatch
-
-Add an update operation to the batch.
-
-**Parameters:**
-- `path` - Document path
-- `data` - Document data as JSON string
-
-**Returns:**
-- This WriteBatch instance (for chaining)
-
-#### delete(path: string): WriteBatch
-
-Add a delete operation to the batch.
-
-**Parameters:**
-- `path` - Document path
-
-**Returns:**
-- This WriteBatch instance (for chaining)
-
-#### commit(): void
-
-Commit the batch atomically.
-
-All operations in the batch will be committed together. If any operation fails, the entire batch will be rolled back.
-
-### CompactionStats
-
-Interface containing compaction statistics:
-
-```typescript
-interface CompactionStats {
-  files_before: number;        // Number of files before compaction
-  files_after: number;         // Number of files after compaction
-  entries_before: number;      // Number of entries before compaction
-  entries_after: number;       // Number of entries after compaction
-  tombstones_removed: number;  // Number of tombstones removed
-  size_before: number;         // Size before compaction (bytes)
-  size_after: number;          // Size after compaction (bytes)
-}
-```
-
-## Platform Support
-
-- Windows (x64)
-- macOS (Intel and Apple Silicon)
-- Linux (x64 and ARM64)
-
-## Error Handling
-
-All operations may throw errors. Use try-catch blocks:
-
-```javascript
-try {
-  db.put('users/alice', JSON.stringify({ name: 'Alice' }));
-} catch (error) {
-  console.error('Failed to write document:', error.message);
-}
-```
-
-Common errors:
-
-- **PermissionDenied** - Security rules denied the operation
-- **NotFound** - Document not found
-- **InvalidData** - Invalid JSON data
-- **Other** - Database operation failed
-
-## Security Rules
-
-FireLocal supports Firestore-compatible security rules. Rules are evaluated for every read and write operation.
-
-Example rules:
-
-```javascript
-db.loadRules(`
-  service cloud.firestore {
-    match /databases/{database}/documents {
-      // Allow public read, authenticated write
-      match /public/{document=**} {
-        allow read: if true;
-        allow write: if request.auth != null;
-      }
-      
-      // Allow users to read/write their own documents
-      match /users/{userId} {
-        allow read, write: if request.auth.uid == userId;
-      }
-      
-      // Deny all other access
-      match /{document=**} {
-        allow read, write: if false;
-      }
-    }
-  }
-`);
-```
-
-## Performance Tips
-
-1. **Use Batch Operations** - Batch multiple writes for better performance
-2. **Run Compaction** - Periodically run compaction to reclaim space
-3. **Flush Memtable** - Call flush() to ensure data is written to disk
-4. **Limit Document Size** - Keep documents reasonably sized
-
-## Examples
-
-### User Management
-
-```javascript
-const db = new FireLocal('./data');
-
-// Create user
-db.put('users/alice', JSON.stringify({
-  name: 'Alice',
-  email: 'alice@example.com',
-  created: Date.now()
-}));
-
-// Update user
-const user = JSON.parse(db.get('users/alice'));
-user.email = 'alice.new@example.com';
-db.put('users/alice', JSON.stringify(user));
-
-// Delete user
-db.delete('users/alice');
-```
-
-### Batch Operations
-
-```javascript
-const batch = db.batch();
-
-// Add multiple users
-batch.set('users/alice', JSON.stringify({ name: 'Alice' }));
-batch.set('users/bob', JSON.stringify({ name: 'Bob' }));
-batch.set('users/charlie', JSON.stringify({ name: 'Charlie' }));
-
-// Delete old user
-batch.delete('users/old_user');
-
-// Commit all at once
-batch.commit();
-```
-
-### Data Export
-
-```javascript
-function exportDatabase(db, outputPath) {
-  const fs = require('fs');
-  const data = {};
-  
-  // Note: This is a simple example
-  // In production, you'd need to implement proper iteration
-  
-  fs.writeFileSync(outputPath, JSON.stringify(data, null, 2));
-}
-```
-
-## Troubleshooting
-
-### Database Lock Error
-
-If you see "Database lock poisoned" errors, the database may be corrupted. Try:
-
-1. Close all connections to the database
-2. Delete the database directory
-3. Recreate the database
-
-### Permission Denied Errors
-
-If you get "Security rules check failed" errors:
-
-1. Check your security rules
-2. Ensure rules allow the operation
-3. Verify the document path is correct
-
-### Performance Issues
-
-If the database is slow:
-
-1. Run compaction: `db.compact()`
-2. Flush memtable: `db.flush()`
-3. Check document sizes
-4. Use batch operations for multiple writes
+See the [main README](https://github.com/rajdipk/Firelocal#readme) for how sync works, the limitations and a comparison with alternatives. There's a full example app in [`examples/node-todo`](https://github.com/rajdipk/Firelocal/tree/main/examples/node-todo).
 
 ## License
 
-MIT
-
-## Support
-
-For issues, questions, or contributions, visit:
-https://github.com/rajdipk/Firelocal
+Licensed under either of [MIT](https://github.com/rajdipk/Firelocal/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/rajdipk/Firelocal/blob/main/LICENSE-APACHE), at your option.

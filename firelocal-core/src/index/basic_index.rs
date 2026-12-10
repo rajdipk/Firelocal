@@ -136,12 +136,23 @@ impl IndexProvider for BasicIndexProvider {
             }
             // All other operators: return every candidate in the collection;
             // FireLocal::query post-filters with the actual predicate.
-            _ => Ok(state
-                .collections
-                .get(collection)
-                .map(|d| d.iter().cloned().collect())
-                .unwrap_or_default()),
+            _ => Ok(Self::list_locked(&state, collection)),
         }
+    }
+
+    fn list(&self, collection: &str) -> Result<Vec<String>> {
+        let state = self.state.read().unwrap();
+        Ok(Self::list_locked(&state, collection))
+    }
+}
+
+impl BasicIndexProvider {
+    fn list_locked(state: &IndexState, collection: &str) -> Vec<String> {
+        state
+            .collections
+            .get(collection)
+            .map(|d| d.iter().cloned().collect())
+            .unwrap_or_default()
     }
 }
 

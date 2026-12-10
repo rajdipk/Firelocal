@@ -32,3 +32,23 @@ def array_remove(elements: List[Any]) -> dict:
 def delete_field() -> dict:
     """Delete the field from the document."""
     return {"type": "Delete"}
+
+
+class FieldValue:
+    """Firestore-style namespace for the same sentinels.
+
+    Example:
+        >>> doc.update({"visits": FieldValue.increment(1)})
+    """
+
+    server_timestamp = staticmethod(server_timestamp)
+    increment = staticmethod(increment)
+    delete = staticmethod(delete_field)
+
+    @staticmethod
+    def array_union(*elements: Any) -> dict:
+        return array_union(list(elements))
+
+    @staticmethod
+    def array_remove(*elements: Any) -> dict:
+        return array_remove(list(elements))

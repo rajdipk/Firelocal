@@ -1,24 +1,30 @@
 {
-  "name": "@firelocal/node",
+  "name": "firelocal",
   "version": "0.1.0",
-  "description": "Offline-first database with Firestore API compatibility for Node.js",
-  "main": "index.js",
-  "types": "index.d.ts",
+  "description": "Offline-first embedded document database with a Firestore-style API and optional Firestore sync",
+  "main": "firestore.js",
+  "types": "firestore.d.ts",
   "scripts": {
     "build": "napi build --platform --release",
     "build:debug": "napi build --platform",
-    "test": "node test.js"
+    "test": "node test.js && node test/api.test.js",
+    "prepublishOnly": "napi prepublish -t npm",
+    "artifacts": "napi artifacts",
+    "version": "napi version"
   },
   "keywords": [
     "firestore",
-    "offline",
+    "firebase",
+    "offline-first",
+    "local-first",
+    "embedded-database",
     "database",
     "nosql",
-    "firelocal",
+    "sync",
     "napi"
   ],
   "author": "FireLocal Team",
-  "license": "MIT",
+  "license": "MIT OR Apache-2.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/rajdipk/Firelocal.git",
@@ -29,9 +35,9 @@
     "@napi-rs/cli": "^2.18.4"
   },
   "napi": {
-    "name": "firelocal-js",
+    "name": "firelocal",
     "triples": {
-      "defaults": true,
+      "defaults": false,
       "additional": [
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
@@ -40,5 +46,20 @@
         "x86_64-pc-windows-msvc"
       ]
     }
+  },
+  "files": [
+    "firestore.js",
+    "firestore.d.ts",
+    "index.js",
+    "index.d.ts",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "homepage": "https://github.com/rajdipk/Firelocal#readme",
+  "bugs": {
+    "url": "https://github.com/rajdipk/Firelocal/issues"
   }
 }

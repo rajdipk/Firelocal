@@ -144,4 +144,4 @@ dart test --coverage
 
 ## License
 
-MIT License
+Licensed under either of [MIT](https://github.com/rajdipk/Firelocal/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/rajdipk/Firelocal/blob/main/LICENSE-APACHE), at your option.

@@ -1,0 +1,267 @@
+name: CI
+
+# Build and test every package. Publishing lives in release.yml.
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Core Rust Testing
+  test-core:
+    name: Test Core Library
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Check Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (Linting)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Clippy without sync (the WASM configuration)
+        run: cargo clippy -p firelocal-core --no-default-features --all-targets -- -D warnings
+
+      - name: Build Core
+        run: cargo build -p firelocal-core --release --verbose
+
+      - name: Test Core
+        run: cargo test -p firelocal-core --release --verbose
+
+      - name: Build CLI
+        run: cargo build -p firelocal-cli --release --verbose
+
+      - name: Test CLI
+        run: cargo test -p firelocal-cli --release --verbose
+
+      - name: Check package versions agree
+        if: runner.os == 'Linux'
+        run: python3 scripts/set-version.py --check "$(grep -m1 '^version' firelocal-core/Cargo.toml | cut -d'"' -f2)"
+
+      - name: Check every package is MIT OR Apache-2.0
+        if: runner.os == 'Linux'
+        run: python3 scripts/check-license.py
+
+      - name: Package crates (dry run)
+        if: runner.os == 'Linux'
+        run: cargo publish -p firelocal-core --dry-run
+
+  # WASM Build
+  build-wasm:
+    name: Build WASM Package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+
+      - name: Build WASM Package
+        run: |
+          cd firelocal-wasm
+          wasm-pack build --target web --release
+
+      - name: Upload WASM Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-package
+          path: firelocal-wasm/pkg/
+
+  # JavaScript/Node.js Build
+  build-nodejs:
+    name: Build Node.js Package
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: bindings/js/package-lock.json
+
+      # The napi CLI is an npm devDependency (@napi-rs/cli), installed by
+      # `npm ci` below — it is not a cargo crate.
+      - name: Build Node.js Package
+        run: |
+          cd bindings/js
+          npm ci
+          npm run build
+
+      - name: Test Node.js Package
+        run: |
+          cd bindings/js
+          npm test
+
+  # Python: build the PyO3 extension from source with pip (maturin backend)
+  # and run the tests against the installed package.
+  build-python:
+    name: Build Python Package
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ['3.10', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Lint extension crate
+        if: runner.os == 'Linux'
+        run: |
+          cd bindings/python
+          cargo fmt -- --check
+          cargo clippy -- -D warnings
+
+      - name: Install package and test tools
+        run: pip install ./bindings/python pytest
+
+      - name: Test Python Package
+        # Run from the repo root so `import firelocal` resolves to the
+        # installed package (with its compiled extension), not the source dir.
+        run: pytest bindings/python/tests -v
+
+  # Dart Build
+  build-dart:
+    name: Build Dart Package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Dart
+        uses: dart-lang/setup-dart@v1
+
+      - name: Build Rust Core Library
+        run: cargo build -p firelocal-core --release
+
+      - name: Get Dart Dependencies
+        run: |
+          cd bindings/dart
+          dart pub get
+
+      - name: Test Dart Package
+        env:
+          FIRELOCAL_LIBRARY_PATH: ${{ github.workspace }}/target/release/libfirelocal_core.so
+        run: |
+          cd bindings/dart
+          dart test
+
+      - name: Analyze Dart Package
+        run: |
+          cd bindings/dart
+          dart analyze --fatal-warnings
+
+      - name: Upload Dart Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dart-package
+          path: bindings/dart/
+
+  # C#/.NET Build
+  build-dotnet:
+    name: Build .NET Package
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        # The csproj files target net8.0; older SDKs cannot restore them.
+        dotnet-version: ['8.0.x']
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up .NET ${{ matrix.dotnet-version }}
+        uses: actions/setup-dotnet@v3
+        with:
+          dotnet-version: ${{ matrix.dotnet-version }}
+
+      - name: Build Rust Core Library
+        run: cargo build -p firelocal-core --release
+
+      - name: Restore .NET Dependencies
+        run: |
+          cd bindings/dotnet
+          dotnet restore
+
+      - name: Build .NET Package
+        run: |
+          cd bindings/dotnet
+          dotnet build --configuration Release
+
+      - name: Add native library to loader path (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "${{ github.workspace }}/target/release" >> "$GITHUB_PATH"
+
+      - name: Test .NET Package
+        env:
+          LD_LIBRARY_PATH: ${{ github.workspace }}/target/release
+          DYLD_LIBRARY_PATH: ${{ github.workspace }}/target/release
+        run: |
+          cd bindings/dotnet
+          dotnet test --configuration Release
+
+      - name: Pack .NET Package
+        run: |
+          cd bindings/dotnet
+          dotnet pack --configuration Release
+
+      - name: Upload .NET Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dotnet-package-${{ matrix.os }}-${{ matrix.dotnet-version }}
+          # dotnet pack writes the nupkg into the project's own bin dir.
+          path: bindings/dotnet/FireLocal/bin/Release/*.nupkg
+          if-no-files-found: error

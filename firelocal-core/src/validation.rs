@@ -9,31 +9,30 @@ use anyhow::{anyhow, Result};
 const MAX_PATH_LENGTH: usize = 4096;
 const MAX_PATH_DEPTH: usize = 100;
 
-/// Validate document path
+/// Maximum bytes in one path segment (Firestore's document-id limit).
+const MAX_SEGMENT_BYTES: usize = 1500;
+
+/// Validate a document path, following Firestore's document-id rules:
 ///
-/// Rules:
-/// - Not empty
-/// - Maximum 4096 characters
-/// - Maximum 100 segments
-/// - No leading/trailing slashes
-/// - No consecutive slashes
-/// - Valid characters: alphanumeric, underscore, hyphen
+/// - not empty, at most 4096 characters and 100 segments
+/// - no leading, trailing or consecutive slashes
+/// - each segment at most 1500 bytes, not `.` or `..`
+/// - no segment of the form `__name__` (reserved; FireLocal stores its own
+///   bookkeeping under `__firelocal__/`)
+/// - no control characters
 pub fn validate_path(path: &str) -> Result<()> {
     if path.is_empty() {
         return Err(anyhow!("Path cannot be empty"));
     }
-
     if path.len() > MAX_PATH_LENGTH {
         return Err(anyhow!(
             "Path too long (max {} characters)",
             MAX_PATH_LENGTH
         ));
     }
-
     if path.starts_with('/') || path.ends_with('/') {
         return Err(anyhow!("Path cannot start or end with '/'"));
     }
-
     if path.contains("//") {
         return Err(anyhow!("Path cannot contain consecutive slashes"));
     }
@@ -47,10 +46,23 @@ pub fn validate_path(path: &str) -> Result<()> {
         if segment.is_empty() {
             return Err(anyhow!("Path segment cannot be empty"));
         }
-        for c in segment.chars() {
-            if !c.is_alphanumeric() && c != '_' && c != '-' {
-                return Err(anyhow!("Invalid character in path: '{}'", c));
-            }
+        if segment.len() > MAX_SEGMENT_BYTES {
+            return Err(anyhow!(
+                "Path segment too long (max {} bytes)",
+                MAX_SEGMENT_BYTES
+            ));
+        }
+        if segment == "." || segment == ".." {
+            return Err(anyhow!("Path segment cannot be '.' or '..'"));
+        }
+        if segment.len() >= 4 && segment.starts_with("__") && segment.ends_with("__") {
+            return Err(anyhow!(
+                "Path segment '{}' is reserved (ids of the form __name__ are reserved)",
+                segment
+            ));
+        }
+        if let Some(c) = segment.chars().find(|c| c.is_control()) {
+            return Err(anyhow!("Invalid control character in path: {:?}", c));
         }
     }
 
@@ -190,7 +202,13 @@ mod tests {
         assert!(validate_path("/users/alice").is_err());
         assert!(validate_path("users/alice/").is_err());
         assert!(validate_path("users//alice").is_err());
-        assert!(validate_path("users/alice@domain").is_err());
+        assert!(validate_path("users/__firelocal__").is_err());
+        assert!(validate_path("__firelocal__/outbox/users/a").is_err());
+        assert!(validate_path("users/..").is_err());
+        assert!(validate_path("users/a\nb").is_err());
+        // Firestore-style ids beyond [A-Za-z0-9_-] are allowed.
+        assert!(validate_path("users/alice@example.com").is_ok());
+        assert!(validate_path("users/Ana María").is_ok());
     }
 
     #[test]

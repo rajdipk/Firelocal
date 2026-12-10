@@ -1,5 +1,6 @@
-//! Background sync: a worker thread that periodically pushes locally
-//! modified documents to the configured remote store.
+//! Background sync: a worker thread that periodically pushes pending local
+//! changes to the configured remote store and, optionally, pulls a set of
+//! collections back.
 //!
 //! ```no_run
 //! use firelocal_core::sync::background::BackgroundSync;
@@ -18,9 +19,10 @@
 //! ```
 //!
 //! Notes:
-//! - The dirty-document set is in-memory: documents modified before a crash
-//!   are pushed again only when they are next written.
-//! - Deletions are not propagated (RemoteStore has no delete operation).
+//! - Pending changes are persisted (see [`crate::sync`]), so nothing is lost
+//!   if the app exits before a pass runs; the next pass pushes it.
+//! - The database mutex is held for the whole pass, including network I/O.
+//!   Keep the interval reasonable and the remote reachable-or-failing-fast.
 //! - If no remote store is configured, the worker logs an error and stops.
 
 use crate::store::io::Storage;
@@ -36,10 +38,20 @@ pub struct BackgroundSync {
 }
 
 impl BackgroundSync {
-    /// Spawn the worker. Every `interval` it pushes all dirty documents via
-    /// [`FireLocal::sync_dirty`]. The database lock is held only while a
-    /// sync pass runs.
+    /// Spawn a push-only worker: every `interval` it pushes all pending
+    /// changes via [`FireLocal::sync_push_pending`].
     pub fn start<S: Storage>(db: Arc<Mutex<FireLocal<S>>>, interval: Duration) -> Self {
+        Self::start_with_collections(db, interval, Vec::new())
+    }
+
+    /// Spawn a two-way worker: every `interval` it pushes pending changes,
+    /// then pulls each of `collections` (see
+    /// [`FireLocal::sync_collections`]). The first pass runs immediately.
+    pub fn start_with_collections<S: Storage>(
+        db: Arc<Mutex<FireLocal<S>>>,
+        interval: Duration,
+        collections: Vec<String>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
 
@@ -49,12 +61,17 @@ impl BackgroundSync {
                 // Sleep in short ticks so stop() is responsive even with
                 // long intervals.
                 let tick = Duration::from_millis(100).min(interval.max(Duration::from_millis(1)));
-                let mut elapsed = Duration::ZERO;
+                // Two-way workers sync right away so the app starts fresh.
+                let mut elapsed = if collections.is_empty() {
+                    Duration::ZERO
+                } else {
+                    interval
+                };
 
                 while !stop_flag.load(Ordering::Relaxed) {
-                    std::thread::sleep(tick);
-                    elapsed += tick;
                     if elapsed < interval {
+                        std::thread::sleep(tick);
+                        elapsed += tick;
                         continue;
                     }
                     elapsed = Duration::ZERO;
@@ -63,9 +80,10 @@ impl BackgroundSync {
                         Ok(guard) => guard,
                         Err(poisoned) => poisoned.into_inner(),
                     };
-                    match db.sync_dirty() {
-                        Ok(0) => {}
-                        Ok(n) => log::info!("background sync pushed {n} document(s)"),
+                    let refs: Vec<&str> = collections.iter().map(String::as_str).collect();
+                    match db.sync_collections(&refs) {
+                        Ok(report) if report == Default::default() => {}
+                        Ok(report) => log::info!("background sync: {report:?}"),
                         Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
                             log::error!("background sync stopping: {e}");
                             break;
@@ -112,7 +130,7 @@ impl Drop for BackgroundSync {
 mod tests {
     use super::*;
     use crate::model::Document;
-    use crate::sync::RemoteStore;
+    use crate::sync::{RemoteDocument, RemoteStore};
 
     struct RecordingRemote {
         pushed: Arc<Mutex<Vec<String>>>,
@@ -123,8 +141,15 @@ mod tests {
             self.pushed.lock().unwrap().push(doc.path.clone());
             Ok(())
         }
-        fn pull(&self, _path: &str) -> Result<Option<Document>, String> {
+        fn delete(&self, path: &str) -> Result<(), String> {
+            self.pushed.lock().unwrap().push(format!("-{path}"));
+            Ok(())
+        }
+        fn pull(&self, _path: &str) -> Result<Option<RemoteDocument>, String> {
             Ok(None)
+        }
+        fn list(&self, _collection: &str) -> Result<Vec<RemoteDocument>, String> {
+            Ok(Vec::new())
         }
     }
 
@@ -157,7 +182,7 @@ mod tests {
 
         worker.stop();
         assert_eq!(pushed.lock().unwrap().as_slice(), ["users/alice"]);
-        assert_eq!(db.lock().unwrap().dirty_count(), 0);
+        assert_eq!(db.lock().unwrap().pending_count(), 0);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

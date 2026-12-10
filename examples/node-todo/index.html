@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FireLocal todos</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { max-width: 32rem; margin: 3rem auto; padding: 0 1rem; }
+  form { display: flex; gap: .5rem; }
+  input[type=text] { flex: 1; padding: .5rem; font: inherit; }
+  ul { list-style: none; padding: 0; }
+  li { display: flex; align-items: center; gap: .5rem; padding: .4rem 0; border-bottom: 1px solid #8884; }
+  li.done span { text-decoration: line-through; opacity: .6; }
+  li button { margin-left: auto; }
+  small { opacity: .7; }
+</style>
+</head>
+<body>
+<h1>Todos</h1>
+<form id="add"><input type="text" id="title" placeholder="What needs doing?" autocomplete="off" required><button>Add</button></form>
+<ul id="list"></ul>
+<small id="status">connecting…</small>
+<script>
+  const list = document.getElementById('list');
+  const status = document.getElementById('status');
+  const send = (method, path, body) =>
+    fetch(path, { method, headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body) });
+
+  document.getElementById('add').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const input = document.getElementById('title');
+    send('POST', '/todos', { title: input.value });
+    input.value = '';
+  });
+
+  new EventSource('/events').onmessage = (e) => {
+    const { todos, pending } = JSON.parse(e.data);
+    list.replaceChildren(...todos.map((t) => {
+      const li = document.createElement('li');
+      li.className = t.done ? 'done' : '';
+      const box = Object.assign(document.createElement('input'), { type: 'checkbox', checked: t.done });
+      box.onchange = () => send('PATCH', `/todos/${t.id}`, { done: box.checked });
+      const label = Object.assign(document.createElement('span'), { textContent: t.title });
+      const del = Object.assign(document.createElement('button'), { textContent: '✕', title: 'Delete' });
+      del.onclick = () => send('DELETE', `/todos/${t.id}`);
+      li.append(box, label, del);
+      return li;
+    }));
+    status.textContent = `${todos.length} todos · ${pending} change(s) waiting to sync`;
+  };
+</script>
+</body>
+</html>

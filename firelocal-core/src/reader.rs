@@ -94,6 +94,9 @@ impl DbReader {
 
     /// Fetch one document. Tombstoned/missing keys return `None`.
     pub fn get(&self, key: &str) -> Option<&[u8]> {
+        if crate::is_internal_key(key) {
+            return None;
+        }
         self.docs.get(key).and_then(|v| v.as_deref())
     }
 
@@ -103,6 +106,7 @@ impl DbReader {
         self.docs
             .range(prefix.to_string()..)
             .take_while(|(k, _)| k.starts_with(prefix))
+            .filter(|(k, _)| !crate::is_internal_key(k))
             .filter_map(|(k, v)| v.as_deref().map(|v| (k.as_str(), v)))
             .take(limit)
             .collect()
@@ -110,7 +114,10 @@ impl DbReader {
 
     /// Number of live (non-tombstoned) documents in the view.
     pub fn len(&self) -> usize {
-        self.docs.values().filter(|v| v.is_some()).count()
+        self.docs
+            .iter()
+            .filter(|(k, v)| v.is_some() && !crate::is_internal_key(k))
+            .count()
     }
 
     pub fn is_empty(&self) -> bool {

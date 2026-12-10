@@ -1,0 +1,42 @@
+{
+  "name": "firelocal-darwin-arm64",
+  "version": "0.1.0",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "main": "firelocal.darwin-arm64.node",
+  "files": [
+    "firelocal.darwin-arm64.node",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ],
+  "description": "Offline-first embedded document database with a Firestore-style API and optional Firestore sync",
+  "keywords": [
+    "firestore",
+    "firebase",
+    "offline-first",
+    "local-first",
+    "embedded-database",
+    "database",
+    "nosql",
+    "sync",
+    "napi"
+  ],
+  "author": "FireLocal Team",
+  "homepage": "https://github.com/rajdipk/Firelocal#readme",
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rajdipk/Firelocal.git",
+    "directory": "bindings/js"
+  },
+  "bugs": {
+    "url": "https://github.com/rajdipk/Firelocal/issues"
+  }
+}
