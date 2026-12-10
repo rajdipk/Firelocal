@@ -238,7 +238,8 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          name="firelocal-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          # A branch run (workflow_dispatch) can have "/" in its ref name.
+          name="firelocal-${GITHUB_REF_NAME//\//-}-${{ matrix.target }}"
           mkdir "$name"
           cp README.md LICENSE-MIT LICENSE-APACHE "$name/"
           if [[ "${{ runner.os }}" == "Windows" ]]; then
